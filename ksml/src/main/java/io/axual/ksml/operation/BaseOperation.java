@@ -69,6 +69,7 @@ import io.stoatflow.core.topology.StreamPartitioner;
 import io.stoatflow.core.topology.TableJoined;
 import io.stoatflow.core.topology.ValueJoiner;
 import io.stoatflow.core.topology.ValueJoinerWithKey;
+import io.stoatflow.core.topology.ValueJoinerWithStreamAndMappedKey;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.common.utils.Bytes;
 import org.jspecify.annotations.NonNull;
@@ -503,29 +504,8 @@ public abstract class BaseOperation implements StreamOperation {
         return new UserValueJoiner(function, tags);
     }
 
-    /**
-     * Key selector and joiner for a stream-globalTable join, where the joiner also gets the mapped key.
-     */
-    protected record MappedKeyJoin(KeyValueMapper<Object, Object, Object> keySelector,
-                                   ValueJoinerWithKey<Object, Object, Object, Object> joiner) {
-    }
-
-    protected MappedKeyJoin mappedKeyJoinOf(KeyValueMapper<Object, Object, Object> keySelector, UserFunction joiner, MetricTags tags) {
-        // StoatFlow has no ValueJoinerWithStreamAndMappedKey. It calls the joiner right after the key selector,
-        // for the same record and on the same thread, so the key selector keeps its result for the joiner.
-        final var userJoiner = new UserValueJoiner(joiner, tags);
-        final var mappedKey = new ThreadLocal<>();
-        return new MappedKeyJoin(
-                (key, value) -> {
-                    final var result = keySelector.apply(key, value);
-                    mappedKey.set(result);
-                    return result;
-                },
-                (key, value, tableValue) -> {
-                    final var result = mappedKey.get();
-                    mappedKey.remove();
-                    return userJoiner.apply(key, result, value, tableValue);
-                });
+    protected ValueJoinerWithStreamAndMappedKey<Object, Object, Object, Object, Object> valueJoinerWithStreamAndMappedKey(UserFunction function, MetricTags tags) {
+        return new UserValueJoiner(function, tags);
     }
 
     protected KeyValueStateStoreDefinition validateKeyValueStore(StateStoreDefinition store, StreamDataType keyType, StreamDataType valueType) {

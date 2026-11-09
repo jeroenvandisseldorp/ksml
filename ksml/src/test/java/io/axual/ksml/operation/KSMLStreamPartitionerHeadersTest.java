@@ -31,7 +31,6 @@ import io.stoatflow.testutils.TestRecord;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -53,9 +52,9 @@ class KSMLStreamPartitionerHeadersTest {
 
     @KSMLTest(topology = "pipelines/test-stream-partitioner-headers.yaml")
     void partitionerReadsHeaders() {
-        events.pipeInput(new TestRecord<>("event1", "keep me", headers("route", "keep"), Instant.now()));
-        events.pipeInput(new TestRecord<>("event2", "drop me", headers("route", "drop"), Instant.now()));
-        events.pipeInput("event3", "no headers");
+        events.pipeInput(new TestRecord<>("event1", "keep me", headers("route", "keep")));
+        events.pipeInput(new TestRecord<>("event2", "drop me", headers("route", "drop")));
+        events.pipeInput(new TestRecord<>("event3", "no headers"));
 
         assertThat(routedEvents.readKeyValuesToList()).containsExactly(
                 new KeyValue<>("event1", "keep me"),

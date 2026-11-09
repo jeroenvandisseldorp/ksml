@@ -31,7 +31,6 @@ import io.stoatflow.testutils.TestRecord;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -79,8 +78,8 @@ class KSMLCustomParametersTest {
 
     @KSMLTest(topology = "pipelines/test-custom-parameters-with-optional-builtins.yaml")
     void partitionerWithCustomParameterGetsHeaders() {
-        events.pipeInput(new TestRecord<>("event1", "keep me", headers("route", "keep"), Instant.now()));
-        events.pipeInput(new TestRecord<>("event2", "drop me", headers("route", "drop"), Instant.now()));
+        events.pipeInput(new TestRecord<>("event1", "keep me", headers("route", "keep")));
+        events.pipeInput(new TestRecord<>("event2", "drop me", headers("route", "drop")));
 
         assertThat(routedEvents.readKeyValuesToList()).containsExactly(new KeyValue<>("event1", "keep me"));
     }

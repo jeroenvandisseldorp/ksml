@@ -64,9 +64,8 @@ public class LeftJoinWithGlobalTableOperation extends BaseOperation {
         checkType("Join globalKTable keyType", gk, equalTo(k));
         final var sel = userFunctionOf(context, KEYSELECTOR_NAME, keySelector, gk, superOf(k), superOf(v));
         final var joiner = userFunctionOf(context, VALUEJOINER_NAME, valueJoiner, rv, superOf(k), superOf(v), superOf(gv));
-        final var mappedKeyJoin = mappedKeyJoinOf(new UserKeyTransformer(sel, tags), joiner, tags);
-        final var userSel = mappedKeyJoin.keySelector();
-        final var userJoiner = mappedKeyJoin.joiner();
+        final var userSel = new UserKeyTransformer(sel, tags);
+        final var userJoiner = valueJoinerWithStreamAndMappedKey(joiner, tags);
         final var named = namedOf();
         final KStream<Object, Object> output = named != null
                 ? input.stream.leftJoin(otherGlobalKTable.globalTable, userSel, userJoiner, named)

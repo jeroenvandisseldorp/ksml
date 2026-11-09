@@ -25,7 +25,7 @@ import io.stoatflow.core.topology.GlobalKTable;
 import io.stoatflow.core.topology.KStream;
 import io.stoatflow.core.topology.KeyValueMapper;
 import io.stoatflow.core.topology.Named;
-import io.stoatflow.core.topology.ValueJoinerWithKey;
+import io.stoatflow.core.topology.ValueJoinerWithStreamAndMappedKey;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -53,6 +53,6 @@ class LeftJoinWithGlobalTableOperationTest extends OperationTestBase {
                 operationConfig("leftJoinGlobal"), globalTableDefinition(), keyValueMapper(), valueJoiner());
 
         assertThat(operation.apply(input, mockContext())).isInstanceOf(KStreamWrapper.class);
-        verify(stream).leftJoin(any(GlobalKTable.class), any(KeyValueMapper.class), any(ValueJoinerWithKey.class), any(Named.class));
+        verify(stream).leftJoin(any(GlobalKTable.class), any(KeyValueMapper.class), any(ValueJoinerWithStreamAndMappedKey.class), any(Named.class));
     }
 }

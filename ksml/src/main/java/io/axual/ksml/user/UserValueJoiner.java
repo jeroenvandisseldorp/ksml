@@ -30,10 +30,11 @@ import io.axual.ksml.metric.MetricTags;
 import io.axual.ksml.python.Invoker;
 import io.stoatflow.core.topology.ValueJoiner;
 import io.stoatflow.core.topology.ValueJoinerWithKey;
+import io.stoatflow.core.topology.ValueJoinerWithStreamAndMappedKey;
 
 import static io.axual.ksml.definition.DefinitionConstants.PARAM_MAPPED_KEY;
 
-public class UserValueJoiner extends Invoker implements ValueJoiner<Object, Object, Object>, ValueJoinerWithKey<Object, Object, Object, Object> {
+public class UserValueJoiner extends Invoker implements ValueJoiner<Object, Object, Object>, ValueJoinerWithKey<Object, Object, Object, Object>, ValueJoinerWithStreamAndMappedKey<Object, Object, Object, Object, Object> {
     private static final DataType EXPECTED_RESULT_TYPE = DataType.UNKNOWN;
     private static final NativeDataObjectMapper NATIVE_MAPPER = new DataObjectFlattener();
     // Number of arguments for a globalTable join: 3, or more when the function declares mappedKey
@@ -57,10 +58,7 @@ public class UserValueJoiner extends Invoker implements ValueJoiner<Object, Obje
         return timeExecutionOf(() -> function.call(NATIVE_MAPPER.toDataObject(key), NATIVE_MAPPER.toDataObject(value1), NATIVE_MAPPER.toDataObject(value2)));
     }
 
-    /**
-     * Joiner for a stream-globalTable join, which also gets the key that the key selector returned.
-     * StoatFlow has no ValueJoinerWithStreamAndMappedKey, so BaseOperation.mappedKeyJoinOf calls this directly.
-     */
+    @Override
     public DataObject apply(Object streamKey, Object mappedKey, Object streamValue, Object tableValue) {
         return timeExecutionOf(() -> function.call(withOptionalArgument(argumentCount, () -> NATIVE_MAPPER.toDataObject(mappedKey),
                 NATIVE_MAPPER.toDataObject(streamKey), NATIVE_MAPPER.toDataObject(streamValue), NATIVE_MAPPER.toDataObject(tableValue))));

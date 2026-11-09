@@ -70,15 +70,6 @@ public class UserStreamPartitioner extends Invoker implements StreamPartitioner<
     }
 
     @Override
-    @Nonnull
-    public Optional<Set<Integer>> partitions(@Nonnull String topic, Object key, Object value, int numPartitions) {
-        // StoatFlow's StreamPartitioner does not get the record headers, so a headers parameter gets an empty list
-        return partitions(topic, key, value, new RecordHeaders(), numPartitions);
-    }
-
-    /**
-     * Called directly by the KSML producer, which has the record headers.
-     */
     public Optional<Set<Integer>> partitions(String topic, Object key, Object value, Headers headers, int numPartitions) {
         final var result = timeExecutionOf(() -> function.call(arguments(topic, key, value, headers, numPartitions)));
         // Check for old-style partitioner return value (one partition number)
@@ -102,5 +93,12 @@ public class UserStreamPartitioner extends Invoker implements StreamPartitioner<
         if (!hasHeadersParameter) return new DataObject[]{topicArg, keyArg, valueArg, partitionsArg};
         final var headersArg = HEADER_MAPPER.toDataObject(Objects.requireNonNullElseGet(headers, RecordHeaders::new));
         return new DataObject[]{topicArg, keyArg, valueArg, headersArg, partitionsArg};
+    }
+
+    // Still abstract in StoatFlow, which calls the method with headers
+    @Override
+    @Nonnull
+    public Optional<Set<Integer>> partitions(@Nonnull String topic, Object key, Object value, int numPartitions) {
+        return partitions(topic, key, value, new RecordHeaders(), numPartitions);
     }
 }

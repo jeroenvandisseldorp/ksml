@@ -27,6 +27,7 @@ import io.axual.ksml.parser.UserTypeParser;
 import io.axual.ksml.proxy.store.ProxyUtil;
 import io.axual.ksml.python.PythonContext;
 import io.axual.ksml.python.PythonContextConfig;
+import io.axual.ksml.python.PythonNativeMapper;
 import io.axual.ksml.util.Pair;
 import io.stoatflow.testutils.TopologyTestDriver;
 import lombok.extern.slf4j.Slf4j;
@@ -99,12 +100,12 @@ public class AssertionRunner {
                     return TestResult.error(suiteName, testName,
                             "Assert block references undeclared stream '" + block.on() + "'");
                 }
-                var records = recordCache.computeIfAbsent(stream.topic(), k -> collectOutputRecords(stream));
-                args.add(Pair.of("records", ProxyUtil.toPython(records)));
+                var records = recordCache.computeIfAbsent(stream.topic(), _ -> collectOutputRecords(stream));
+                args.add(Pair.of("records", PYTHON_MAPPER.toRealPythonValue(pythonContext.context(), records)));
             }
 
             // If stores are specified, inject store proxies
-            if (block.stores() != null) {
+            if (!block.stores().isEmpty()) {
                 for (var storeName : block.stores()) {
                     var store = driver.getKeyValueStore(storeName);
                     if (store == null) {
@@ -150,6 +151,7 @@ public class AssertionRunner {
     }
 
     private static final NativeDataObjectMapper NATIVE_MAPPER = new NativeDataObjectMapper();
+    private static final PythonNativeMapper PYTHON_MAPPER = new PythonNativeMapper();
     private static final String ASSERTION_ERROR = "AssertionError";
 
     private List<Map<String, Object>> collectOutputRecords(StreamDefinition stream) {
@@ -231,16 +233,10 @@ public class AssertionRunner {
 
     private String extractAssertionMessage(org.graalvm.polyglot.PolyglotException e) {
         var message = e.getMessage();
-        if (message != null && message.contains(ASSERTION_ERROR)) {
-            // Try to extract the user-provided assertion message
-            var idx = message.indexOf(ASSERTION_ERROR + ":");
-            if (idx >= 0) {
-                return message.substring(idx);
-            }
-            idx = message.indexOf(ASSERTION_ERROR);
-            if (idx >= 0) {
-                return message.substring(idx);
-            }
+        // Extract the user-provided assertion message by stripping anything in front
+        var idx = message.indexOf(ASSERTION_ERROR);
+        if (idx > 0) {
+            return message.substring(idx);
         }
         return message;
     }

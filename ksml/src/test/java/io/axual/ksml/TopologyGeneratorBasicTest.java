@@ -25,13 +25,22 @@ import com.google.common.collect.ImmutableMap;
 import io.axual.ksml.data.notation.binary.BinaryNotation;
 import io.axual.ksml.data.notation.json.JsonNotation;
 import io.axual.ksml.definition.parser.TopologyDefinitionParser;
+import io.axual.ksml.exception.TopologyException;
 import io.axual.ksml.execution.ExecutionContext;
+import io.axual.ksml.generator.TopologyDefinition;
 import io.axual.ksml.generator.YAMLObjectMapper;
 import io.axual.ksml.parser.ParseNode;
 import io.axual.ksml.type.UserType;
+import io.stoatflow.core.state.KeyValue;
 import io.stoatflow.core.topology.StreamsBuilder;
+import io.stoatflow.core.topology.Topology;
 import io.stoatflow.core.topology.TopologyDescription;
+import io.stoatflow.testutils.TopologyTestDriver;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.kafka.common.serialization.LongDeserializer;
+import org.apache.kafka.common.serialization.LongSerializer;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.graalvm.home.Version;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -46,6 +55,8 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Slf4j
 class TopologyGeneratorBasicTest {
@@ -67,13 +78,7 @@ class TopologyGeneratorBasicTest {
         ExecutionContext.INSTANCE.notationLibrary().register(BinaryNotation.NOTATION_NAME, new BinaryNotation(jsonNotation::serde));
         ExecutionContext.INSTANCE.notationLibrary().register(JsonNotation.NOTATION_NAME, jsonNotation);
 
-        final var uri = ClassLoader.getSystemResource("pipelines/" + nr + "-demo.yaml").toURI();
-        final var path = Paths.get(uri);
-        final var definition = YAMLObjectMapper.INSTANCE.readValue(Files.readString(path), JsonNode.class);
-        final var definitions = ImmutableMap.of("definition",
-                new TopologyDefinitionParser("test").parse(ParseNode.fromRoot(definition, "test")));
-        final var topologyGenerator = new TopologyGenerator("some.app.id");
-        final var topology = topologyGenerator.create(streamsBuilder, definitions);
+        final var topology = createTopology("pipelines/" + nr + "-demo.yaml");
         final TopologyDescription description = topology.describe();
         log.info("{}", description);
 
@@ -84,8 +89,164 @@ class TopologyGeneratorBasicTest {
         assertThat(cleanDescription(description.toString())).isEqualTo(reference);
     }
 
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("join with a table that a later pipeline saves fails parsing")
+    void joinTableSavedByLaterPipelineIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-join-saved-table-wrong-order.yaml"))
+                .hasMessageContaining("Error in pipeline definition \"join_pipeline\"")
+                .rootCause()
+                .hasMessageContaining("Unknown table \"t2joined\"");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("join with \"table\" naming a saved stream fails the topology build")
+    void joinTableNamingSavedStreamIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-join-saved-stream-as-table.yaml"))
+                .isInstanceOf(TopologyException.class)
+                .hasMessageContaining("Join table \"filtered_other\" must be a table, but found");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("join with \"globalTable\" naming a saved table fails parsing")
+    void joinGlobalTableNamingSavedTableIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-join-saved-table-as-globaltable.yaml"))
+                .hasMessageContaining("Error in pipeline definition \"join_pipeline\"")
+                .rootCause()
+                .hasMessageContaining("Unknown globalTable \"updates_table\"");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("saving a result with an \"as\" name that is defined under tables fails parsing")
+    void asNameDefinedAsTableIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-as-name-clashes-with-table.yaml"))
+                .hasMessageContaining("Error in pipeline definition \"latest_orders\"")
+                .rootCause()
+                .hasMessageContaining("\"as: orders\" is already defined under \"tables\"");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("a pipeline without sink named like a defined stream still builds")
+    void pipelineNameDefinedAsStreamIsAccepted() {
+        assertThatCode(() -> createTopology("pipelines/test-pipeline-name-clashes-with-stream.yaml"))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("a pipeline with a sink named like a defined stream builds, because it saves nothing under its name")
+    void pipelineWithSinkNamedLikeStreamIsAccepted() {
+        assertThatCode(() -> createTopology("pipelines/test-pipeline-with-sink-named-like-stream.yaml"))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("cogroup with a stream that a later pipeline saves fails the topology build")
+    void cogroupStreamSavedByLaterPipelineIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-cogroup-wrong-order.yaml"))
+                .isInstanceOf(TopologyException.class)
+                .hasMessageContaining("grouped_refunds")
+                .hasMessageContaining("not found")
+                .hasMessageContaining("defined before this one");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("a pipeline that continues from a cogrouped stream that another pipeline added a stream to fails the topology build")
+    void cogroupedStreamExtendedByOtherPipelineIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-cogroup-extended-twice.yaml"))
+                .isInstanceOf(TopologyException.class)
+                .hasMessageContaining("with_third")
+                .hasMessageContaining("already has a stream added by another pipeline");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("aggregating a saved cogroup after another pipeline added a stream to it fails the topology build")
+    void aggregateOfExtendedCogroupIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-cogroup-extend-before-aggregate.yaml"))
+                .isInstanceOf(TopologyException.class)
+                .hasMessageContaining("only_first")
+                .hasMessageContaining("already has a stream added by another pipeline");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("aggregating a saved window of a cogroup that another pipeline added a stream to fails the topology build")
+    void windowedCogroupOfExtendedCogroupIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-cogroup-windowed-extended.yaml"))
+                .isInstanceOf(TopologyException.class)
+                .hasMessageContaining("windowed_totals")
+                .hasMessageContaining("already has a stream added by another pipeline");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("cogroup with a stream from \"streams:\" fails the topology build with a hint")
+    void cogroupWithStreamsEntryIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-cogroup-streams-entry.yaml"))
+                .isInstanceOf(TopologyException.class)
+                .hasMessageContaining("Cogroup stream \"refunds\" is a topic definition");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("cogroup with a table from \"tables:\" fails the topology build with a hint")
+    void cogroupWithTablesEntryIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-cogroup-tables-entry.yaml"))
+                .isInstanceOf(TopologyException.class)
+                .hasMessageContaining("Cogroup stream \"refunds\" is a topic definition");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("cogroup with a stream that another definition file saves fails the topology build")
+    void cogroupStreamSavedInOtherFileIsRejected() {
+        assertThatThrownBy(() -> createTopology("pipelines/test-cogroup-other-file-saves.yaml", "pipelines/test-cogroup-other-file-uses.yaml"))
+                .isInstanceOf(TopologyException.class)
+                .hasMessageContaining("grouped_refunds")
+                .hasMessageContaining("in the same definition file");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("a grouped stream from groupBy in a cogroup and also in count shares one repartition")
+    void repartitionedStreamInCogroupAndCountWorks() throws Exception {
+        // Kafka Streams needs topology.optimization=all for this. StoatFlow ignores that setting and builds it anyway.
+        final var topology = createTopology("pipelines/test-cogroup-group-by-shared.yaml");
+        try (final var driver = new TopologyTestDriver(topology)) {
+            final var first = driver.createInputTopic("first_topic", new StringSerializer(), new LongSerializer());
+            final var second = driver.createInputTopic("second_topic", new StringSerializer(), new LongSerializer());
+            final var output = driver.createOutputTopic("output_topic", new StringDeserializer(), new LongDeserializer());
+            first.pipeInput("A", 1L);
+            second.pipeInput("a", 2L);
+
+            // The cogroup total, then the cogroup total and the count after the record from second_topic
+            assertThat(output.readKeyValuesToList()).containsExactly(
+                    new KeyValue<>("A", 1L),
+                    new KeyValue<>("A", 21L),
+                    new KeyValue<>("A", 1L));
+        }
+    }
+
+    // Each resource is a separate definition file, built in the given order
+    private Topology createTopology(String... resources) throws Exception {
+        final var definitions = ImmutableMap.<String, TopologyDefinition>builder();
+        for (final var resource : resources) {
+            final var uri = ClassLoader.getSystemResource(resource).toURI();
+            final var definition = YAMLObjectMapper.INSTANCE.readValue(Files.readString(Paths.get(uri)), JsonNode.class);
+            definitions.put(resource, new TopologyDefinitionParser("test").parse(ParseNode.fromRoot(definition, "test")));
+        }
+        return new TopologyGenerator("some.app.id").create(streamsBuilder, definitions.build());
+    }
+
     /**
-     * Evaluates the condition for the test above.
+     * Evaluates the condition for the tests above.
      */
     static boolean isRunningOnGraalVM() {
         return Version.getCurrent().isRelease();

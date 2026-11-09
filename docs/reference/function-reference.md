@@ -229,6 +229,8 @@ When calling this function from Python:
 configurable_logger(key, value, prefix="DEBUG")
 ```
 
+Custom parameters come right after the built-in ones. Only the optional built-in parameter `mappedKey` (in a `valueJoiner`) comes last, after the custom parameters.
+
 ### Parameter Definition Structure
 
 When defining custom parameters:
@@ -264,7 +266,7 @@ Below is a table with all 21 function types in KSML.
 | [reducer](#reducer)                                                     | Combine two values into one                      | reduce                                      |
 |                                                                         |                                                  |                                             |
 | **Special Purpose Functions**                                           |                                                  |                                             |
-| [foreignKeyExtractor](#foreignkeyextractor)                             | Extract a key from a join table's record         | join, leftJoin                              |
+| [foreignKeyExtractor](#foreignkeyextractor)                             | Get the key of the other table from a table value | join, leftJoin                              |
 | [generator](#generator)                                                 | Function used in producers to generate a message | producer                                    |
 | [generic](#generic)                                                     | Generic custom function                          |                                             |
 | [keyValueMapper](#keyvaluemapper)                                       | Convert key and value into a single output value | groupBy, join, leftJoin                     |
@@ -640,7 +642,9 @@ Combined value
 
 ### foreignKeyExtractor
 
-Extracts a key from a join table's record. Used during join operations to determine which records to join.
+Gets a value of the input table and returns the key of the other table to join with. Used in a `join` or `leftJoin`
+between two tables, when the join key is in the value instead of the record key. Both sides must be tables: with a
+stream as input, KSML stops with an error. Add `toTable` before the join to turn a stream into a table.
 
 #### Parameters
 
@@ -673,6 +677,7 @@ The key to look up in the table being joined with
 
 The foreignKeyExtractor enables table joins where the join key is embedded within the record value rather than being the
 record key. This example demonstrates order enrichment by joining with customer data using a foreign key relationship.
+The orders arrive as a stream, so the pipeline turns them into a table with `toTable` first.
 
 **Example**
 
@@ -895,12 +900,13 @@ Determines which partition a record should be sent to when writing to a Kafka to
 |---------------|---------|------------------------------------------------------------------------|
 | topic         | String  | The name of the topic the record is being sent to                     |
 | key           | Any     | The key of the record being partitioned                               |
-| value         | Any     | The value of the record being partitioned                             |
+| value         | Any     | The value of the record being partitioned. `None` in a foreign-key join |
+| headers       | List    | The record headers, as a list of `{"key": ..., "value": ...}` like in `metadataTransformer` |
 | numPartitions | Integer | The total number of partitions available in the target topic          |
 
 #### Return Value
 
-An integer representing the partition number (0 to numPartitions-1) where the record should be sent
+An integer representing the partition number (0 to numPartitions-1) where the record should be sent, or a list of partition numbers to send it to several partitions. An empty list drops the record.
 
 #### Example
 
@@ -963,15 +969,16 @@ When running this example, you'll see log messages like:
 
 Combines values from two streams or tables during join operations, creating enriched records that contain data from both
 sources. The function must handle cases where one or both values might be null, depending on the join type (inner, left,
-outer). This function has access to the join key for context-aware value combination.
+outer).
 
 #### Parameters
 
 | Parameter | Type | Description                            |
 |-----------|------|----------------------------------------|
-| key       | Any  | The join key used to match records     |
+| key       | Any  | The key of the record. In a globalTable join, the key of the stream record. `None` in a join between two tables and in a stream-stream `outerJoin` |
 | value1    | Any  | The value from the first stream/table  |
 | value2    | Any  | The value from the second stream/table |
+| mappedKey | Any  | In a globalTable join, the key that the `mapper` returned. `None` in all other joins |
 
 #### Return Value
 
@@ -1191,7 +1198,7 @@ relationship helps you leverage Kafka Streams documentation and concepts:
 |---------------------|------------------------------------------------|------------------------------------|
 | foreignKeyExtractor | `Function<V,FK>`                               | Extract foreign key for joins      |
 | keyValueMapper      | `KeyValueMapper<K,V,VR>`                       | Convert key-value to single output |
-| valueJoiner         | `ValueJoiner<V1,V2,VR>`                        | Join values from two streams       |
+| valueJoiner         | `ValueJoiner`, `ValueJoinerWithKey` or `ValueJoinerWithStreamAndMappedKey`, by join type | Join values from two streams       |
 
 #### Stream Related Functions
 | KSML Function Type  | Kafka Streams Interface                        | Purpose                            |

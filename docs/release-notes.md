@@ -32,7 +32,7 @@
 
 ## 2.0.0 (unreleased)
 
-Major dependency upgrades. This release moves KSML to Jackson 3, Apicurio Registry 3 and the matching Avro, Protobuf, Wire and Confluent versions. The Kafka client version is unchanged. Some changes below are breaking, so please read the [Upgrading to 2.0.0](migration-to-2.0.0.md) guide before you upgrade.
+Major dependency upgrades. This release moves KSML to Jackson 3, Apicurio Registry 3 and the matching Avro, Protobuf, Wire and Confluent versions, and upgrades Kafka from 4.3 to 4.4.0. Some changes below are breaking, so please read the [Upgrading to 2.0.0](migration-to-2.0.0.md) guide before you upgrade.
 
 * Upgraded to Jackson 3 (the `tools.jackson` packages) across all modules.
 * Upgraded to Apicurio Registry 3. Breaking change: the basic-auth config keys were renamed. Use `apicurio.registry.auth.username` and `apicurio.registry.auth.password` instead of the old `apicurio.auth.username` and `apicurio.auth.password`. KSML now fails at startup with a clear error if the old keys are still present, so it never silently drops your credentials.
@@ -40,13 +40,25 @@ Major dependency upgrades. This release moves KSML to Jackson 3, Apicurio Regist
 * Breaking change: `apicurio.registry.auto-register.if-exists` no longer accepts `RETURN`. Use one of `FAIL`, `CREATE_VERSION` or `FIND_OR_CREATE_VERSION`.
 * The Apicurio notations (`apicurio_avro`, `apicurio_jsonschema`, `apicurio_protobuf`) keep the same on-wire format as 1.x. KSML still pins the serde options explicitly (updated to the Apicurio v3 config keys) rather than depending on the Apicurio v3 defaults, so the schema id stays a 4-byte content id in the payload with no Kafka headers. Verified on 2.0.0 for all three notations. No topic reprocessing is needed. Set `apicurio.registry.headers.enabled: true` if you want the header-based id format instead.
 * Runner config validation is strict again: an unknown or misspelled key in `ksml-runner.yaml` fails at startup instead of being silently ignored (Jackson 3 changed this default, so KSML re-enables the strict check).
-* Moved off the deprecated Kafka Streams error-handler and admin APIs. The Kafka client version is unchanged: it stays on the same 4.x version that KSML 1.3.0 already used.
+* Upgraded Kafka Streams and the Kafka clients from 4.3 to 4.4.0.
+* Moved off the deprecated Kafka Streams error-handler, admin, stream partitioner and globalTable join APIs.
+* A `streamPartitioner` function now gets the record headers in a new `headers` parameter, before `numPartitions`, in the order that Kafka Streams uses.
+* In a join with a globalTable, the `valueJoiner` now gets the key that the `mapper` returned in a new `mappedKey` parameter. `key` is still the key of the stream record.
 * Upgraded Protobuf and Wire to their 4.x and 6.x major versions.
 * Added first-class support for Avro logical types (`uuid`, `decimal`, `date`, `time-millis`, `time-micros`, `timestamp-millis`, `timestamp-micros`, `local-timestamp-millis`, `local-timestamp-micros`). KSML keeps the logical type on read and write. See [issue #415](https://github.com/Axual/ksml/issues/415) and [issue #583](https://github.com/Axual/ksml/issues/583).
 * Breaking change: an Avro `decimal` field is now a string in KSML, for example `"123.45"`, where it used to be raw bytes. Python code that treated the field as bytes must be updated. See [Upgrading to 2.0.0](migration-to-2.0.0.md).
 * KSML checks a value against its logical type. Writing an invalid value fails; reading one is logged as a warning and passed through, so a bad record in an upstream topic does not stop your application.
 * An Avro `decimal` may grow its precision between schema versions as long as the scale stays the same. Narrowing the precision or changing the scale is rejected.
 * JSON Schema now reads the `format: uuid` string format as a `uuid` logical type and keeps it on read and write.
+* Fixed `partitioner` and `otherPartitioner` in a foreign-key `join` and `leftJoin` between tables. `otherPartitioner` was ignored when `partitioner` was not set, and setting only `partitioner` failed with "Invoker: function can not be null".
+* `cogroup` can now combine more than one grouped stream. A new optional `stream` field on `cogroup` adds a grouped stream that an earlier pipeline saved with `as`, each with its own aggregator. See [issue #728](https://github.com/Axual/ksml/issues/728).
+* `join`, `leftJoin`, `outerJoin` and `merge` can now use the result of an earlier pipeline, saved with `as`, as the `stream` or `table` to join or merge with. See [issue #286](https://github.com/Axual/ksml/issues/286).
+* Breaking change: an `as` name can no longer be the same as a name under `streams`, `tables` or `globalTables`. KSML now stops with a parse error. Before, a `from` with that name silently got the saved result instead of the defined stream or table. A pipeline without a sink, whose result is saved under the pipeline name, only logs a warning for such a name. See [Upgrading to 2.0.0](migration-to-2.0.0.md).
+* Fixed `toTable` without a `store` after a step like `filter`. A later join with that table failed at startup with "Failed to initialize value serdes".
+* Fixed a foreign-key `join` and `leftJoin` between tables: a correct `foreignKeyExtractor` was rejected, and tables with different key types failed.
+* Breaking change: a `join` or `leftJoin` with `foreignKeyExtractor` now needs a table as input. Before, the extractor was silently ignored. See [Upgrading to 2.0.0](migration-to-2.0.0.md).
+* Errors reported by KSML now keep their cause, so stack traces in the logs show "Caused by" sections. A parse error is logged once, not once for each parser level.
+* Fixed `aggregate` after `cogroup` and `windowBySession`, which always failed at startup with "Merger is expected to take at least 3 parameters".
 
 ## 1.3.0 (2026-06-23)
 
@@ -196,6 +208,7 @@ to:
 
 ### BUG FIXES
 
+* Fixed `copy.deepcopy()` failing with `TypeError: cannot pickle 'ForeignDict' object` on values read from a state store or passed into a Python function. Python now always receives a real `dict` or `list`. Broken since 1.2.1. ([#707](https://github.com/Axual/ksml/pull/707))
 * Fixed AVRO CharSequence crash with nested objects ([#163](https://github.com/Axual/ksml/pull/163))
 * Resolved excessive CPU usage issue ([#157](https://github.com/Axual/ksml/pull/157))
 * Fixed multiple join operation issues ([#136](https://github.com/Axual/ksml/pull/136), [#143](https://github.com/Axual/ksml/pull/143), [#225](https://github.com/Axual/ksml/pull/225))

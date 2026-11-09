@@ -1,6 +1,6 @@
 # Upgrading to KSML 2.0.0
 
-KSML 2.0.0 is a major release. It upgrades the core libraries that KSML is built on: Jackson (2 to 3), Apicurio Registry (2 to 3), Protobuf (4.x), Wire (6.x) and the Confluent serdes (8.x). The Kafka client version is unchanged.
+KSML 2.0.0 is a major release. It upgrades the core libraries that KSML is built on: Jackson (2 to 3), Apicurio Registry (2 to 3), Protobuf (4.x), Wire (6.x) and the Confluent serdes (8.x). It also upgrades Kafka Streams and the Kafka clients from 4.3 to 4.4.0.
 
 Most of these upgrades are internal, but a few of them change how you configure KSML. Please read this page before you upgrade a running deployment.
 
@@ -16,6 +16,10 @@ Before you upgrade, check each item below:
 * Remove `apicurio.registry.as-confluent`, and replace `Legacy4ByteIdHandler` with `Default4ByteIdHandler` if you set `apicurio.registry.id-handler` yourself.
 * Fix any typo'd keys in your runner config, because unknown keys now fail at startup again.
 * If you read an Avro `decimal` field in Python, change the code to expect a string instead of bytes.
+* If a `streamPartitioner` or `valueJoiner` function uses a global variable called `headers` or `mappedKey`, rename it.
+* If Python code calls a `streamPartitioner` function by position, pass `headers` before `numPartitions`, or call it by name.
+* Rename any `as` name that is also a name under `streams`, `tables` or `globalTables`.
+* Add `toTable` before any `join` or `leftJoin` with `foreignKeyExtractor` that has a stream as input.
 * If you build your own code on top of the KSML libraries, update the Jackson package names.
 
 ## Apicurio Registry 3
@@ -122,6 +126,58 @@ This also changed for any other unreadable definition file. On the 1.x line a de
 
 What you need to do: make sure each KSML definition file has no duplicate keys before you upgrade.
 
+## An `as` name can not be a defined stream or table name
+
+KSML now stops with a parse error when a pipeline saves its result with `as` under a name that is also defined under `streams`, `tables` or `globalTables`:
+
+```
+"as: orders" is already defined under "tables". Use another name
+```
+
+On the 1.x line this was accepted. A later `from` with that name then silently got the saved result, not the defined stream or table, because `from` looks for a saved result first.
+
+A pipeline without a sink saves its result under the pipeline name. If that name is also defined under `streams`, `tables` or `globalTables`, KSML only logs a warning, so these definitions still start.
+
+What you need to do: rename the `as` name, and every `from` or `cogroup` that uses it. Do not change a `join` or `merge` with that name: it already uses the defined stream or table, and would get the saved result instead.
+
+For a pipeline without a sink, add `as` with another name, and use that name in the later `from` or `cogroup`. Adding `as` leaves the Kafka Streams topology unchanged, so a running application keeps its topics and state.
+
+## A foreign-key join needs a table as input
+
+KSML now stops at startup when a `join` or `leftJoin` with `foreignKeyExtractor` has a stream as input:
+
+```
+A join with "foreignKeyExtractor" needs a table as input, but found a stream. Add "toTable" before the join, or remove "foreignKeyExtractor"
+```
+
+Kafka Streams only has foreign-key joins between two tables. On the 1.x line, KSML accepted a `foreignKeyExtractor` on a stream, but never called it: the stream was joined with the table by the stream's own key. So the join silently found the wrong records, or none.
+
+What you need to do: add `toTable` before the join, and `toStream` after it if the next steps need a stream:
+
+```yaml
+# Before (KSML 1.x)
+via:
+  - type: join
+    table: customers
+    foreignKeyExtractor: extract_customer_id
+    valueJoiner: join_order_customer
+
+# After (KSML 2.0.0)
+via:
+  - type: toTable
+  - type: join
+    table: customers
+    foreignKeyExtractor: extract_customer_id
+    valueJoiner: join_order_customer
+  - type: toStream
+```
+
+The result of the join is then a table that is updated when an order or its customer changes. If you meant to join the stream by its own key, remove `foreignKeyExtractor` instead.
+
+After `toStream`, a record can have a `null` value when the customer is deleted or the order gets another customer. Make the next steps accept `None`, or add a `filter` that drops these records.
+
+The new steps add Kafka topics to your application: `toTable` adds a state store with a changelog topic, and the foreign-key join adds a subscription store with a changelog topic and two internal topics for subscription registrations and responses. If topics are created by hand or need ACLs in your cluster, set them up before the upgrade.
+
 ## Avro logical types
 
 KSML now understands Avro logical types (`uuid`, `decimal`, `date`, `time-millis`, `time-micros`,
@@ -172,9 +228,23 @@ because both can lose digits.
 
 ## Kafka Streams error handlers
 
-For pipeline authors who write KSML YAML, there is nothing to change here. The Kafka client version is unchanged in KSML 2.0.0: it stays on the same 4.x version that KSML 1.3.0 already used.
+For pipeline authors who write KSML YAML, there is nothing to change here.
 
 KSML did move off the Kafka Streams handler methods that 4.x deprecated. If you implement your own Kafka Streams error handler against the KSML libraries, `handle` became `handleError`, and the enum results were replaced by `Response.resume()`, `Response.fail()` and `Response.retry()`.
+
+## Kafka 4.4
+
+KSML 2.0.0 upgrades Kafka Streams and the Kafka clients from 4.3 (used by KSML 1.3.x) to 4.4.0. For pipeline authors, there is nothing to change.
+
+Two function types get a new parameter:
+
+* A `streamPartitioner` gets the record headers in `headers`. Its parameters are now `topic`, `key`, `value`, `headers` and `numPartitions`, in the order that Kafka Streams uses.
+* A `valueJoiner` in a join with a globalTable gets the key that the `mapper` returned in `mappedKey`. This parameter is optional and comes last, so `key`, `value1` and `value2` keep their position.
+
+Existing functions work without changes, with two exceptions:
+
+* If such a function uses a global variable called `headers` or `mappedKey`, for example from `globalCode`, rename that variable. The new parameter hides it, and `global headers` in the function code fails at startup.
+* If Python code calls a `streamPartitioner` function by position, for example `my_partitioner(topic, key, value, 4)`, pass `headers` before `numPartitions`, or call the function by name. A `generic` function with only `topic`, `key`, `value` and `numPartitions` still works as a partitioner.
 
 ## Protobuf and Wire
 

@@ -24,18 +24,27 @@ package io.axual.ksml.operation;
 import io.axual.ksml.definition.FunctionDefinition;
 import io.axual.ksml.exception.TopologyException;
 import io.axual.ksml.generator.TopologyBuildContext;
+import io.axual.ksml.generator.TopologyResources;
 import io.axual.ksml.stream.CogroupedKStreamWrapper;
 import io.axual.ksml.stream.KGroupedStreamWrapper;
 import io.axual.ksml.stream.StreamWrapper;
 import io.axual.ksml.user.UserAggregator;
 import io.stoatflow.core.topology.CogroupedKStream;
+import lombok.Getter;
+
+import java.util.ArrayList;
+import java.util.List;
 
 public class CogroupOperation extends BaseOperation {
     private static final String AGGREGATOR_NAME = "Aggregator";
+    // "as" name of the grouped stream to add
+    @Getter
+    private final String stream;
     private final FunctionDefinition aggregator;
 
-    public CogroupOperation(OperationConfig config, FunctionDefinition aggregator) {
+    public CogroupOperation(OperationConfig config, String stream, FunctionDefinition aggregator) {
         super(config);
+        this.stream = stream;
         this.aggregator = aggregator;
     }
 
@@ -46,6 +55,9 @@ public class CogroupOperation extends BaseOperation {
          *          final Aggregator<? super K, ? super V, VOut> aggregator)
          */
 
+        if (stream != null) {
+            throw topologyError("Cogroup \"stream\" is not allowed on a grouped stream, found \"" + stream + "\"");
+        }
         checkNotNull(aggregator, AGGREGATOR_NAME.toLowerCase());
         final var k = input.keyType();
         final var v = input.valueType();
@@ -53,7 +65,7 @@ public class CogroupOperation extends BaseOperation {
         final var aggr = userFunctionOf(context, AGGREGATOR_NAME, aggregator, vOut, superOf(k), superOf(v), equalTo(vOut));
         final var userAggr = new UserAggregator(aggr, tags);
         final CogroupedKStream<Object, Object> output = input.groupedStream.cogroup(userAggr);
-        return new CogroupedKStreamWrapper(output, k, vOut);
+        return new CogroupedKStreamWrapper(output, List.of(input.groupedStream), k, vOut);
     }
 
     @Override
@@ -64,11 +76,47 @@ public class CogroupOperation extends BaseOperation {
          *          final Aggregator<? super K, ? super VIn, VOut> aggregator)
          */
 
-        // This is a method that we do not support currently. Due to the pipeline nature of KSML, we can at most ask
-        // for a reference to a KGroupedStream as parameter. That parameter could currently only come from the result
-        // of another pipeline, which then happens to be of Java-type KGroupedStream. It seems a little far-fetched
-        // for KSML users to grasp the technicalities under the hood well enough to use this properly. Therefore, this
-        // is unsupported for now and we throw an exception with this explicit message.
-        throw new TopologyException("Cogroup operations are not supported for CogroupedStreams");
+        if (stream == null) {
+            throw topologyError("This cogroup needs \"stream\": the \"as\" name of a grouped stream from an earlier pipeline");
+        }
+        checkNotNull(aggregator, AGGREGATOR_NAME.toLowerCase());
+        input.checkNotExtended();
+        final var other = lookupGroupedStream(context);
+        if (input.contains(other.groupedStream)) {
+            throw topologyError(streamLabel() + " is already part of this cogroup. Each grouped stream can be added only once, with one aggregator");
+        }
+        final var k = input.keyType();
+        final var vIn = other.valueType();
+        final var vOut = input.valueType();
+        checkType(streamLabel() + " keyType", other.keyType(), equalTo(k));
+        final var aggr = userFunctionOf(context, AGGREGATOR_NAME, aggregator, vOut, superOf(k), superOf(vIn), equalTo(vOut));
+        final var userAggr = new UserAggregator(aggr, tags);
+        input.markExtended();
+        final CogroupedKStream<Object, Object> output = input.cogroupedStream.cogroup(other.groupedStream, userAggr);
+        final var groupedStreams = new ArrayList<>(input.groupedStreams);
+        groupedStreams.add(other.groupedStream);
+        return new CogroupedKStreamWrapper(output, groupedStreams, k, vOut);
+    }
+
+    private KGroupedStreamWrapper lookupGroupedStream(TopologyBuildContext context) {
+        final var wrapper = findSavedStream(context, stream);
+        if (!(wrapper instanceof KGroupedStreamWrapper) && context.isTopicDefinition(stream)) throw notGroupedTopicError();
+        return requireSavedStream(wrapper, KGroupedStreamWrapper.class, streamLabel(),
+                "a grouped stream (the result of groupBy or groupByKey)",
+                "Save a grouped stream with \"as: " + stream + "\" " + TopologyResources.SAVED_EARLIER);
+    }
+
+    // Unlike in merge and join, "stream" is not a topic definition, so explain the likely mistake
+    private TopologyException notGroupedTopicError() {
+        return topologyError(streamLabel() + " is a topic definition, but cogroup needs a grouped stream. Save it with groupByKey or groupBy and \"as\" in a pipeline before this one");
+    }
+
+    private String streamLabel() {
+        return "Cogroup stream \"" + stream + "\"";
+    }
+
+    @Override
+    public String toString() {
+        return super.toString() + (stream != null ? " [stream=\"" + stream + "\"]" : "");
     }
 }

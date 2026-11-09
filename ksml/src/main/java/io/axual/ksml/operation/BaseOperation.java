@@ -22,7 +22,9 @@ package io.axual.ksml.operation;
 
 import io.axual.ksml.data.compare.Assignable;
 import io.axual.ksml.data.mapper.DataObjectFlattener;
+import io.axual.ksml.data.object.DataInteger;
 import io.axual.ksml.data.object.DataObject;
+import io.axual.ksml.data.object.DataString;
 import io.axual.ksml.data.type.DataType;
 import io.axual.ksml.data.type.TupleType;
 import io.axual.ksml.data.type.WindowedType;
@@ -31,15 +33,24 @@ import io.axual.ksml.definition.KeyValueStateStoreDefinition;
 import io.axual.ksml.definition.ParameterDefinition;
 import io.axual.ksml.definition.SessionStateStoreDefinition;
 import io.axual.ksml.definition.StateStoreDefinition;
+import io.axual.ksml.definition.StreamDefinition;
+import io.axual.ksml.definition.TableDefinition;
+import io.axual.ksml.definition.TopologyResource;
 import io.axual.ksml.definition.WindowStateStoreDefinition;
+import io.axual.ksml.dsl.KSMLDSL;
 import io.axual.ksml.exception.ExecutionException;
 import io.axual.ksml.exception.TopologyException;
 import io.axual.ksml.generator.StreamDataType;
 import io.axual.ksml.generator.TopologyBuildContext;
+import io.axual.ksml.generator.TopologyResources;
 import io.axual.ksml.metric.MetricTags;
 import io.axual.ksml.store.StoreUtil;
+import io.axual.ksml.stream.KStreamWrapper;
+import io.axual.ksml.stream.KTableWrapper;
+import io.axual.ksml.stream.StreamWrapper;
 import io.axual.ksml.type.UserType;
 import io.axual.ksml.user.UserFunction;
+import io.axual.ksml.user.UserStreamPartitioner;
 import io.axual.ksml.user.UserValueJoiner;
 import io.stoatflow.core.state.KeyValueStore;
 import io.stoatflow.core.state.SessionStore;
@@ -68,9 +79,12 @@ import java.util.HashMap;
 import java.util.Optional;
 import java.util.Set;
 
+import static io.axual.ksml.definition.DefinitionConstants.HEADERS_TYPE;
+
 @Slf4j
 public abstract class BaseOperation implements StreamOperation {
     private static final String ERROR_IN_TOPOLOGY = "Error in topology";
+    private static final String PARTITIONER_NAME = "Partitioner";
 
     private static class NameValidator {
         // Satisfy compiler with dummy constructor
@@ -131,6 +145,34 @@ public abstract class BaseOperation implements StreamOperation {
 
     protected TopologyException topologyError(String message) {
         return new TopologyException(ERROR_IN_TOPOLOGY + ": " + message);
+    }
+
+    // The stream saved with "as: name" by an earlier pipeline, or null
+    protected StreamWrapper findSavedStream(TopologyBuildContext context, String name) {
+        return context.hasStreamWrapper(name) ? context.getStreamWrapper(name, null) : null;
+    }
+
+    protected <W extends StreamWrapper> W requireSavedStream(StreamWrapper wrapper, Class<W> expectedClass, String label, String expectedKind, String notFoundHint) {
+        if (expectedClass.isInstance(wrapper)) return expectedClass.cast(wrapper);
+        if (wrapper == null) throw topologyError(label + " not found. " + notFoundHint);
+        throw topologyError(label + " must be " + expectedKind + ", but found " + wrapper);
+    }
+
+    // A defined stream (by topic) or an "as" name
+    protected KStreamWrapper lookupStream(TopologyBuildContext context, TopologyResource<StreamDefinition> target, String label) {
+        if (target.definition() != null) return context.getStreamWrapper(target.definition());
+        return lookupSavedTarget(context, target.name(), KStreamWrapper.class, label, "a stream", KSMLDSL.STREAMS);
+    }
+
+    // A defined table (by topic) or an "as" name
+    protected KTableWrapper lookupTable(TopologyBuildContext context, TopologyResource<TableDefinition> target, String label) {
+        if (target.definition() != null) return context.getStreamWrapper(target.definition());
+        return lookupSavedTarget(context, target.name(), KTableWrapper.class, label, "a table", KSMLDSL.TABLES);
+    }
+
+    private <W extends StreamWrapper> W lookupSavedTarget(TopologyBuildContext context, String name, Class<W> expectedClass, String label, String expectedKind, String section) {
+        return requireSavedStream(findSavedStream(context, name), expectedClass, label + " \"" + name + "\"", expectedKind,
+                "Define it under \"" + section + "\", or save " + expectedKind + " with \"as: " + name + "\" " + TopologyResources.SAVED_EARLIER);
     }
 
     private UserType[] arrayFrom(UserType element, UserType[] elements) {
@@ -269,6 +311,15 @@ public abstract class BaseOperation implements StreamOperation {
             // mismatch reads as "Reading is not assignable from Reading" with no way to tell why.
             throw topologyError(subject + " is expected to be " + comparator.faultDescription + ", but found " + type.name() + " (" + assignable + ")");
         }
+    }
+
+    protected UserStreamPartitioner userStreamPartitionerOf(TopologyBuildContext context, FunctionDefinition partitioner, StreamDataType k, StreamDataType v) {
+        if (partitioner == null) return null;
+        // Kafka 4.4 order: topic, key, value, headers, numPartitions. A generic function may still have no headers.
+        final var function = UserStreamPartitioner.takesHeaders(partitioner.parameters())
+                ? userFunctionOf(context, PARTITIONER_NAME, partitioner, UserStreamPartitioner.EXPECTED_RESULT_TYPE, equalTo(DataString.DATATYPE), superOf(k), superOf(v), equalTo(HEADERS_TYPE), equalTo(DataInteger.DATATYPE))
+                : userFunctionOf(context, PARTITIONER_NAME, partitioner, UserStreamPartitioner.EXPECTED_RESULT_TYPE, equalTo(DataString.DATATYPE), superOf(k), superOf(v), equalTo(DataInteger.DATATYPE));
+        return new UserStreamPartitioner(function, tags);
     }
 
     protected UserFunction userFunctionOf(TopologyBuildContext context, String functionType, FunctionDefinition function, StreamDataType expectedResultType, TypeComparator... parameters) {
@@ -450,6 +501,31 @@ public abstract class BaseOperation implements StreamOperation {
 
     protected ValueJoinerWithKey<Object, Object, Object, Object> valueJoinerWithKey(UserFunction function, MetricTags tags) {
         return new UserValueJoiner(function, tags);
+    }
+
+    /**
+     * Key selector and joiner for a stream-globalTable join, where the joiner also gets the mapped key.
+     */
+    protected record MappedKeyJoin(KeyValueMapper<Object, Object, Object> keySelector,
+                                   ValueJoinerWithKey<Object, Object, Object, Object> joiner) {
+    }
+
+    protected MappedKeyJoin mappedKeyJoinOf(KeyValueMapper<Object, Object, Object> keySelector, UserFunction joiner, MetricTags tags) {
+        // StoatFlow has no ValueJoinerWithStreamAndMappedKey. It calls the joiner right after the key selector,
+        // for the same record and on the same thread, so the key selector keeps its result for the joiner.
+        final var userJoiner = new UserValueJoiner(joiner, tags);
+        final var mappedKey = new ThreadLocal<>();
+        return new MappedKeyJoin(
+                (key, value) -> {
+                    final var result = keySelector.apply(key, value);
+                    mappedKey.set(result);
+                    return result;
+                },
+                (key, value, tableValue) -> {
+                    final var result = mappedKey.get();
+                    mappedKey.remove();
+                    return userJoiner.apply(key, result, value, tableValue);
+                });
     }
 
     protected KeyValueStateStoreDefinition validateKeyValueStore(StateStoreDefinition store, StreamDataType keyType, StreamDataType valueType) {

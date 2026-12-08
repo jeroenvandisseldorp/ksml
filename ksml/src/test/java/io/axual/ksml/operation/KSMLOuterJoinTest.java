@@ -20,15 +20,20 @@ package io.axual.ksml.operation;
  * =========================LICENSE_END==================================
  */
 
+import io.axual.ksml.testutil.StorePersistence;
+import io.axual.ksml.testutil.KSMLDriver;
 import io.axual.ksml.testutil.KSMLTest;
 import io.axual.ksml.testutil.KSMLTestExtension;
 import io.axual.ksml.testutil.KSMLTopic;
 import io.stoatflow.testutils.TestInputTopic;
 import io.stoatflow.testutils.TestOutputTopic;
 import lombok.extern.slf4j.Slf4j;
+import io.stoatflow.testutils.TopologyTestDriver;
+import io.stoatflow.core.state.StateStore;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,9 +52,10 @@ public class KSMLOuterJoinTest {
     @KSMLTopic(topic = "joined")
     TestOutputTopic<String,String> mergedTopic;
 
-    @KSMLTest(topology = "pipelines/test-outerjoin-reference.yaml")
-    @DisplayName("Two topics can be outer joined with function reference")
-    void testJoinByReference() {
+    @KSMLDriver
+    TopologyTestDriver driver;
+
+    private void joinAndCheckResults() {
         // given that both topics contain some timestamped records
         inputTopic1.pipeInput("1", "one", 100);
         inputTopic1.pipeInput("2", "two", 100);
@@ -70,6 +76,18 @@ public class KSMLOuterJoinTest {
                 .containsEntry("2", "two,zwei")
                 .containsEntry("3", "three,?")
                 .containsEntry("4", "?,vier");
+    }
+
+    @KSMLTest(topology = "pipelines/test-outerjoin-reference-in-memory.yaml")
+    @DisplayName("Two topics can be outer joined with in-memory join stores")
+    void testJoinWithInMemoryStores() {
+        joinAndCheckResults();
+
+        // Kafka Streams makes the shared store in memory only when it recognizes thisStore's supplier as in memory
+        for (final var store : List.of("left_store", "right_store", "left_store-outer-shared-join-store")) {
+            assertThat(driver.getAllStateStores()).containsKey(store);
+            assertThat(StorePersistence.isPersistent(driver.getAllStateStores().get(store))).as(store).isFalse();
+        }
     }
 
     @KSMLTest(topology = "pipelines/test-outerjoin-inline.yaml")
@@ -122,6 +140,29 @@ public class KSMLOuterJoinTest {
                 .containsEntry("4", "?,vier");
     }
 
+
+    @KSMLTest(topology = "pipelines/test-outerjoin-reference.yaml")
+    @DisplayName("Two topics can be outer joined with function reference")
+    void testJoinByReference() {
+        // given that both topics contain some timestamped records
+        inputTopic1.pipeInput("1", "one", 100);
+        inputTopic1.pipeInput("2", "two", 100);
+        inputTopic1.pipeInput("3", "three", 100);
+
+        inputTopic2.pipeInput("1", "eins",120);
+        inputTopic2.pipeInput("2", "zwei",120);
+        inputTopic2.pipeInput("4", "vier",120);
+
+        // and the join window has passed (by sending a message into the next window)
+        inputTopic1.pipeInput("5", "trois", 6000);
+
+        // the result should contain all keys
+        Map<String, String> keyValues = mergedTopic.readKeyValuesToMap();
+
+        assertThat(keyValues).hasSize(4)
+                .containsEntry("1", "one,eins")
+                .containsEntry("2", "two,zwei")
+                .containsEntry("3", "three,?")
+                .containsEntry("4", "?,vier");
+    }
 }
-
-

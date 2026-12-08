@@ -30,6 +30,7 @@ import io.axual.ksml.execution.ExecutionContext;
 import io.axual.ksml.generator.TopologyDefinition;
 import io.axual.ksml.generator.YAMLObjectMapper;
 import io.axual.ksml.parser.ParseNode;
+import io.axual.ksml.testutil.TestStreamsBuilder;
 import io.axual.ksml.type.UserType;
 import io.stoatflow.core.state.KeyValue;
 import io.stoatflow.core.topology.StreamsBuilder;
@@ -42,6 +43,7 @@ import org.apache.kafka.common.serialization.LongSerializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.graalvm.home.Version;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -53,6 +55,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -60,7 +64,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Slf4j
 class TopologyGeneratorBasicTest {
-    private final StreamsBuilder streamsBuilder = new StreamsBuilder();
+    private final StreamsBuilder streamsBuilder = TestStreamsBuilder.create();
+    // Closed after each test, to free the Python contexts of the topologies
+    private final List<TopologyGenerator> generators = new ArrayList<>();
+
+    @AfterEach
+    void closeGenerators() {
+        generators.forEach(TopologyGenerator::close);
+    }
 
     @BeforeAll
     static void beforeAll() {
@@ -94,9 +105,7 @@ class TopologyGeneratorBasicTest {
     @DisplayName("join with a table that a later pipeline saves fails parsing")
     void joinTableSavedByLaterPipelineIsRejected() {
         assertThatThrownBy(() -> createTopology("pipelines/test-join-saved-table-wrong-order.yaml"))
-                .hasMessageContaining("Error in pipeline definition \"join_pipeline\"")
-                .rootCause()
-                .hasMessageContaining("Unknown table \"t2joined\"");
+                .hasMessageContaining("Error in input node test->pipelines->join_pipeline->via->step1->table: Unknown table \"t2joined\"");
     }
 
     @Test
@@ -113,9 +122,7 @@ class TopologyGeneratorBasicTest {
     @DisplayName("join with \"globalTable\" naming a saved table fails parsing")
     void joinGlobalTableNamingSavedTableIsRejected() {
         assertThatThrownBy(() -> createTopology("pipelines/test-join-saved-table-as-globaltable.yaml"))
-                .hasMessageContaining("Error in pipeline definition \"join_pipeline\"")
-                .rootCause()
-                .hasMessageContaining("Unknown globalTable \"updates_table\"");
+                .hasMessageContaining("Error in input node test->pipelines->join_pipeline->via->step1: Unknown globalTable \"updates_table\"");
     }
 
     @Test
@@ -123,9 +130,7 @@ class TopologyGeneratorBasicTest {
     @DisplayName("saving a result with an \"as\" name that is defined under tables fails parsing")
     void asNameDefinedAsTableIsRejected() {
         assertThatThrownBy(() -> createTopology("pipelines/test-as-name-clashes-with-table.yaml"))
-                .hasMessageContaining("Error in pipeline definition \"latest_orders\"")
-                .rootCause()
-                .hasMessageContaining("\"as: orders\" is already defined under \"tables\"");
+                .hasMessageContaining("Error in input node test->pipelines->latest_orders: \"as: orders\" is already defined under \"tables\"");
     }
 
     @Test
@@ -242,7 +247,9 @@ class TopologyGeneratorBasicTest {
             final var definition = YAMLObjectMapper.INSTANCE.readValue(Files.readString(Paths.get(uri)), JsonNode.class);
             definitions.put(resource, new TopologyDefinitionParser("test").parse(ParseNode.fromRoot(definition, "test")));
         }
-        return new TopologyGenerator("some.app.id").create(streamsBuilder, definitions.build());
+        final var generator = new TopologyGenerator("some.app.id", false, null);
+        generators.add(generator);
+        return generator.create(streamsBuilder, definitions.build());
     }
 
     /**

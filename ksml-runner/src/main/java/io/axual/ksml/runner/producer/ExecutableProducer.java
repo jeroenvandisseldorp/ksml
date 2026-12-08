@@ -25,6 +25,7 @@ import io.axual.ksml.data.mapper.DataObjectConverter;
 import io.axual.ksml.data.object.DataList;
 import io.axual.ksml.data.object.DataObject;
 import io.axual.ksml.data.object.DataTuple;
+import io.axual.ksml.data.serde.TombstoneSerde;
 import io.axual.ksml.definition.ProducerDefinition;
 import io.axual.ksml.exception.TopologyException;
 import io.axual.ksml.execution.ExecutionContext;
@@ -44,6 +45,7 @@ import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.serialization.Serializer;
+import io.axual.ksml.execution.SerializationExceptionOrigin;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -83,7 +85,7 @@ public class ExecutableProducer {
                        MetricTags tags,
                        UserFunction partitioner,
                        ProducerTarget target) {
-        this.name = generator.name;
+        this.name = generator.definition().name();
         this.generator = new UserGenerator(generator, tags);
         this.producerStrategy = producerStrategy;
         this.topic = target.topic();
@@ -114,42 +116,44 @@ public class ExecutableProducer {
      * Return a new instance based on the givan parameters.
      *
      * @param context            the {@link PythonContext}.
-     * @param namespace          the namespace for the function.
      * @param name               the name for the function definition.
      * @param producerDefinition the {@link ProducerDefinition} for this producer.
      * @param kafkaConfig        the Kafka configuration for this producer.
      * @return a new ExecutableProducer instance.
      */
-    public static ExecutableProducer forProducer(PythonContext context, String namespace, String name, ProducerDefinition producerDefinition, Map<String, String> kafkaConfig) {
+    public static ExecutableProducer forProducer(PythonContext context, String name, ProducerDefinition producerDefinition, Map<String, String> kafkaConfig) {
         final var target = producerDefinition.target();
-        final var tags = new MetricTags().append("namespace", namespace);
 
         // Initialize the message generator
         final var gen = producerDefinition.generator();
-        if (gen == null) {
+        if (gen == null)
             throw new TopologyException("Missing generator function for producer \"" + name + "\"");
-        }
-        final var generator = gen.name() != null
-                ? PythonFunction.forGenerator(context, namespace, gen.name(), gen)
-                : PythonFunction.forGenerator(context, namespace, name, gen);
+        // Create metrics tags with the generator namespace (other functions are assumed to have the same namespace)
+        final var tags = new MetricTags().append("namespace", gen.namespace());
+        // Create the Python function for the generator
+        final var generator = PythonFunction.forGenerator(context, gen.withNameIfNotSet(name));
         final var partitioner = target.partitioner() != null
-                ? PythonFunction.forFunction(context, namespace, target.partitioner().name(), target.partitioner())
+                ? PythonFunction.forFunction(context, target.partitioner())
                 : null;
 
         // Initialize the producer strategy
-        final var producerStrategy = new ProducerStrategy(context, namespace, name, tags, producerDefinition);
+        final var producerStrategy = new ProducerStrategy(context, name, tags, producerDefinition);
 
         // Initialize serializers
-        final var keyNotation = ExecutionContext.INSTANCE.notationLibrary().get(target.keyType().notation());
-        final var keySerde = keyNotation.serde(target.keyType().dataType(), true);
-        final var keySerializer = new ResolvingSerializer<>(keySerde.serializer(), kafkaConfig);
-        final var valueNotation = ExecutionContext.INSTANCE.notationLibrary().get(target.valueType().notation());
-        final var valueSerde = valueNotation.serde(target.valueType().dataType(), false);
-        final var valueSerializer = new ResolvingSerializer<>(valueSerde.serializer(), kafkaConfig);
+        final var keySerializer = serializerFor(target.keyType(), true, kafkaConfig);
+        final var valueSerializer = serializerFor(target.valueType(), false, kafkaConfig);
 
         // Set up the producer
         final var producerTarget = new ProducerTarget(target.topic(), target.keyType(), target.valueType(), keySerializer, valueSerializer);
         return new ExecutableProducer(generator, producerStrategy, tags, partitioner, producerTarget);
+    }
+
+    /** Returns the serializer for a key or value type. It writes null as a tombstone, like in pipelines. */
+    static Serializer<Object> serializerFor(UserType type, boolean isKey, Map<String, String> kafkaConfig) {
+        final var notation = ExecutionContext.INSTANCE.notationLibrary().get(type.notation());
+        notation.checkWrite(type.dataType(), isKey);
+        final var serde = new TombstoneSerde(notation.serde(type.dataType(), isKey));
+        return new ResolvingSerializer<>(serde.serializer(), kafkaConfig);
     }
 
     public void produceMessages(Producer<byte[], byte[]> producer) {
@@ -215,13 +219,19 @@ public class ExecutableProducer {
     private List<GeneratedMessage> generateBatch() {
         final var result = new ArrayList<GeneratedMessage>();
         var keepGenerating = true;
-        for (var index = 0; index < producerStrategy.batchSize() && keepGenerating; index++) {
+        final var batchSize = producerStrategy.batchSize();
+        for (var index = 0; index < batchSize && keepGenerating; index++) {
             final var message = generateMessageWithRetries();
             if (message == null) {
                 log.warn("Could not generate a valid message after {} tries, skipping...", MAX_GENERATE_RETRIES);
             } else {
-                // Add the serialized message to the batch
-                result.add(serializeMessage(message));
+                // Add the serialized message to the batch, unless it is skipped after a serialization error
+                final var serialized = serializeMessage(message);
+                if (serialized != null) {
+                    result.add(serialized);
+                } else {
+                    producerStrategy.skippedOneMessage();
+                }
 
                 // Stop after this message when the strategy says it should be the last one produced
                 if (!producerStrategy.continueAfterMessage(message.left(), message.right())) {
@@ -244,7 +254,12 @@ public class ExecutableProducer {
         return null;
     }
 
-    /** Logs and serializes a generated (key, value) message into a {@link GeneratedMessage}. */
+    /**
+     * Logs and serializes a generated (key, value) message into a {@link GeneratedMessage}.
+     *
+     * @return the serialized message, or {@code null} when the produce error handler skips a message
+     * that can not be serialized
+     */
     private GeneratedMessage serializeMessage(Pair<DataObject, DataObject> message) {
         final var key = message.left();
         final var value = message.right();
@@ -256,9 +271,26 @@ public class ExecutableProducer {
 
         // Serialize the message
         final var headers = new RecordHeaders();
-        final var serializedKey = keySerializer.serialize(topic, headers, key);
-        final var serializedValue = valueSerializer.serialize(topic, headers, value);
+        final byte[] serializedKey;
+        final byte[] serializedValue;
+        try {
+            serializedKey = keySerializer.serialize(topic, headers, key);
+        } catch (RuntimeException e) {
+            return skipOrThrow(key, value, e, SerializationExceptionOrigin.KEY);
+        }
+        try {
+            serializedValue = valueSerializer.serialize(topic, headers, value);
+        } catch (RuntimeException e) {
+            return skipOrThrow(key, value, e, SerializationExceptionOrigin.VALUE);
+        }
         return new GeneratedMessage(headers, serializedKey, serializedValue);
+    }
+
+    private GeneratedMessage skipOrThrow(DataObject key, DataObject value, RuntimeException exception, SerializationExceptionOrigin origin) {
+        if (ExecutionContext.INSTANCE.errorHandling().skipUnserializableRecord(name, topic, key, value, exception, origin)) {
+            return null;
+        }
+        throw exception;
     }
 
     private Pair<DataObject, DataObject> generateMessage() {
@@ -325,8 +357,9 @@ public class ExecutableProducer {
 
         if (producerStrategy.validateMessage(key, value)) {
             // keep produced key and value to determine rescheduling later
-            key = DATA_OBJECT_CONVERTER.convert(DEFAULT_NOTATION, key, keyType);
-            value = DATA_OBJECT_CONVERTER.convert(DEFAULT_NOTATION, value, valueType);
+            // None stays null, so it is written as a tombstone
+            key = DataObject.isNone(key) ? null : DATA_OBJECT_CONVERTER.convert(DEFAULT_NOTATION, key, keyType);
+            value = DataObject.isNone(value) ? null : DATA_OBJECT_CONVERTER.convert(DEFAULT_NOTATION, value, valueType);
 
             var okay = true;
 

@@ -35,7 +35,7 @@ import io.stoatflow.core.topology.KTable;
 
 import java.time.Duration;
 
-public class JoinWithTableOperation extends StoreOperation {
+public class JoinWithTableOperation extends StoreOperation implements JoinOperation<TableDefinition> {
     private static final String FOREIGN_KEY_EXTRACTOR_NAME = "ForeignKeyExtractor";
     private static final String VALUEJOINER_NAME = "ValueJoiner";
     private final TopologyResource<TableDefinition> joinTable;
@@ -53,6 +53,16 @@ public class JoinWithTableOperation extends StoreOperation {
         this.gracePeriod = gracePeriod;
         this.partitioner = partitioner;
         this.otherPartitioner = otherPartitioner;
+    }
+
+    @Override
+    public TopologyResource<TableDefinition> joinInput() {
+        return joinTable;
+    }
+
+    @Override
+    public boolean foreignKeyJoin() {
+        return foreignKeyExtractor != null;
     }
 
     @Override
@@ -94,7 +104,7 @@ public class JoinWithTableOperation extends StoreOperation {
         final var ko = otherTable.keyType();
         final var vo = otherTable.valueType();
         final var vr = streamDataTypeOf(firstSpecificType(valueJoiner, vo, v), false);
-        // The foreignKeyExtractor gets a value of this table and returns a key of the other table
+        // The foreignKeyExtractor gets a value (and optionally the key) of this table and returns a key of the other table
         final var fkExtract = userFunctionOf(context, FOREIGN_KEY_EXTRACTOR_NAME, foreignKeyExtractor, ko, superOf(v));
         if (fkExtract != null) {
             return applyForeignKeyJoin(input, context, otherTable, fkExtract, k, v, vo, vr);
@@ -107,7 +117,7 @@ public class JoinWithTableOperation extends StoreOperation {
     /*    Kafka Streams method signature:
      *    <VO, VR> KTable<K, VR> join(
      *          final KTable<K, VO> other,
-     *          final Function<V, KO> foreignKeyExtractor,
+     *          final BiFunction<K, V, KO> foreignKeyExtractor,
      *          final ValueJoiner<V, VO, VR> joiner,
      *          final TableJoined<K, KO> tableJoined,
      *          final Materialized<K, VR, KeyValueStore<Bytes, byte[]>> materialized)
@@ -121,18 +131,11 @@ public class JoinWithTableOperation extends StoreOperation {
         // TableJoined calls the other partitioner with keys of the other table, and no value
         final var userOtherPart = userStreamPartitionerOf(context, otherPartitioner, otherTable.keyType(), v);
         final var tableJoined = tableJoinedOf(userPart, userOtherPart);
-        final var kvStore = validateKeyValueStore(store(), k, vr);
+        final var kvStore = keyValueStoreOrGeneratedWhenRead(context, k, vr);
         final var mat = materializedOf(context, kvStore);
-        final KTable<Object, Object> output;
-        if (tableJoined != null) {
-            output = mat != null
-                    ? input.table.join(otherTable.table, userFkExtract, userJoiner, tableJoined, mat)
-                    : input.table.join(otherTable.table, userFkExtract, userJoiner, tableJoined);
-        } else {
-            output = mat != null
-                    ? input.table.join(otherTable.table, userFkExtract, userJoiner, mat)
-                    : input.table.join(otherTable.table, userFkExtract, userJoiner);
-        }
+        final KTable<Object, Object> output = mat != null
+                ? input.table.join(otherTable.table, userFkExtract, userJoiner, tableJoined, mat)
+                : input.table.join(otherTable.table, userFkExtract, userJoiner, tableJoined);
         return new KTableWrapper(output, k, vr);
     }
 

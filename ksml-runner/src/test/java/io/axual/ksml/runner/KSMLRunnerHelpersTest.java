@@ -23,6 +23,8 @@ package io.axual.ksml.runner;
 import tools.jackson.databind.JsonNode;
 import io.axual.ksml.client.serde.ResolvingDeserializer;
 import io.axual.ksml.client.serde.ResolvingSerializer;
+import io.axual.ksml.data.notation.NotationSettings;
+import io.axual.ksml.data.notation.base.BaseNotation;
 import io.axual.ksml.data.notation.binary.BinaryNotation;
 import io.axual.ksml.data.notation.json.JsonNotation;
 import io.axual.ksml.definition.PipelineDefinition;
@@ -31,28 +33,41 @@ import io.axual.ksml.execution.ErrorHandler;
 import io.axual.ksml.execution.ExecutionContext;
 import io.axual.ksml.generator.TopologyDefinition;
 import io.axual.ksml.generator.YAMLObjectMapper;
+import io.axual.ksml.metric.ProcessorNodeLabels;
+import io.axual.ksml.runner.backend.KafkaStreamsRunner;
 import io.axual.ksml.runner.backend.Runner;
 import io.axual.ksml.runner.config.ApplicationServerConfig;
 import io.axual.ksml.runner.config.ErrorHandlingConfig;
 import io.axual.ksml.runner.config.ErrorHandlingConfig.ErrorTypeHandlingConfig;
 import io.axual.ksml.runner.config.ErrorHandlingConfig.ErrorTypeHandlingConfig.Handler;
 import io.axual.ksml.runner.config.KSMLConfig;
-import io.axual.ksml.runner.config.KSMLRunnerConfig;
 import io.axual.ksml.runner.config.NotationConfig;
 import io.axual.ksml.runner.config.NotationConfig.NotationType;
+import io.axual.ksml.runner.config.PrometheusConfig;
 import io.axual.ksml.runner.config.SchemaRegistryConfig;
 import io.axual.ksml.runner.config.internal.StringMap;
 import io.axual.ksml.runner.exception.ConfigException;
+import io.axual.ksml.runner.exception.RunnerException;
+import io.axual.ksml.runner.prometheus.StreamsMetricLabels;
 import org.apache.kafka.common.serialization.Serdes;
+import io.stoatflow.core.config.StreamsConfig;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.time.Duration;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -241,6 +256,75 @@ class KSMLRunnerHelpersTest {
         assertThat(ExecutionContext.INSTANCE.notationLibrary().getIfExists("incomplete")).isNull();
     }
 
+    @Test
+    @DisplayName("registerNotations gives a notation its entry name and its settings")
+    void registerNotationsPassesEntryNameAndSettings() {
+        final var notations = new KSMLConfig.NotationMap();
+        notations.add("protobuf_two", NotationConfig.builder()
+                .type(NotationType.APICURIO_PROTOBUF)
+                .extraFields(NotationConfig.ExtraFields.FAIL)
+                .build());
+        final var ksmlConfig = new KSMLConfig();
+        ksmlConfig.notations(notations);
+
+        KSMLRunner.registerNotations(ksmlConfig, Map.of());
+
+        final var notation = ExecutionContext.INSTANCE.notationLibrary().getIfExists("protobuf_two");
+        assertThat(notation.name()).isEqualTo("apicurio_protobuf");
+        assertThat(notation.entryName()).isEqualTo("protobuf_two");
+        assertThat(((BaseNotation) notation).context().settings()).containsExactly(Map.entry(NotationSettings.EXTRA_FIELDS, "fail"));
+    }
+
+    @Test
+    @DisplayName("registerNotations stops at a setting that the notation type does not accept")
+    void registerNotationsRefusesSettingOfOtherType() {
+        final var notations = new KSMLConfig.NotationMap();
+        notations.add("myJson", NotationConfig.builder()
+                .type(NotationType.JSON)
+                .wireFormat(NotationConfig.WireFormat.CONFLUENT)
+                .build());
+        final var ksmlConfig = new KSMLConfig();
+        ksmlConfig.notations(notations);
+
+        assertThatThrownBy(() -> KSMLRunner.registerNotations(ksmlConfig, Map.of()))
+                .hasRootCauseInstanceOf(ConfigException.class)
+                .hasMessageContaining("Notation 'myJson' of type 'json' does not accept the setting 'wireFormat'");
+    }
+
+    @Test
+    @DisplayName("notationSettings lists only the settings that are set, by their name in the runner config")
+    void notationSettingsListsSetValues() {
+        assertThat(KSMLRunner.notationSettings(null)).isEmpty();
+        assertThat(KSMLRunner.notationSettings(NotationConfig.builder().type(NotationType.JSON).build())).isEmpty();
+
+        final var config = NotationConfig.builder()
+                .type(NotationType.APICURIO_PROTOBUF)
+                .wireFormat(NotationConfig.WireFormat.CONFLUENT)
+                .extraFields(NotationConfig.ExtraFields.FAIL)
+                .writerSchemaCheck(NotationConfig.WriterSchemaCheck.WARN)
+                .build();
+        assertThat(KSMLRunner.notationSettings(config)).isEqualTo(Map.of(
+                NotationSettings.WIRE_FORMAT, "confluent",
+                NotationSettings.EXTRA_FIELDS, "fail",
+                NotationSettings.WRITER_SCHEMA_CHECK, "warn"));
+    }
+
+    @Test
+    @DisplayName("checkNotationSettings names the settings that the type accepts")
+    void checkNotationSettingsNamesAcceptedSettings() {
+        final var settings = Map.of(NotationSettings.WIRE_FORMAT, "confluent");
+        final var accepted = Set.of(NotationSettings.WRITER_SCHEMA_CHECK, NotationSettings.EXTRA_FIELDS);
+
+        assertThatCode(() -> KSMLRunner.checkNotationSettings("pb", "apicurio_protobuf", settings, Set.of(NotationSettings.WIRE_FORMAT)))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> KSMLRunner.checkNotationSettings("pb", "confluent_protobuf", settings, accepted))
+                .hasRootCauseInstanceOf(ConfigException.class)
+                .hasMessageStartingWith("Notation 'pb' of type 'confluent_protobuf' does not accept the setting 'wireFormat'.")
+                .hasMessageEndingWith("Settings this type accepts: extraFields, writerSchemaCheck");
+        assertThatThrownBy(() -> KSMLRunner.checkNotationSettings("pb", "csv", settings, Set.of()))
+                .hasMessageEndingWith("Settings this type accepts: none");
+    }
+
     // ---- wrapSerde -----------------------------------------------------------------------------
 
     @Test
@@ -297,6 +381,82 @@ class KSMLRunnerHelpersTest {
         verify(failing).stop();
     }
 
+    // ---- shutdownRunners -----------------------------------------------------------------------
+
+    @Test
+    @DisplayName("shutdownRunners stops both runners and waits until they have finished")
+    void shutdownRunnersWaitsForRunners() {
+        final var producer = mock(Runner.class);
+        final var streams = mock(Runner.class);
+        final var runnersDone = new CompletableFuture<Void>();
+        // The runners finish some time after being stopped, for example while Kafka Streams commits and closes
+        CompletableFuture.runAsync(() -> runnersDone.complete(null), CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS));
+
+        KSMLRunner.shutdownRunners(producer, streams, runnersDone, Duration.ofSeconds(10));
+
+        verify(producer).stop();
+        verify(streams).stop();
+        // If the hook returns before the runners are done, the JVM exits before Kafka Streams is closed
+        assertThat(runnersDone).as("shutdownRunners must not return before the runners have finished").isDone();
+    }
+
+    @Test
+    @DisplayName("shutdownRunners gives up waiting after the timeout")
+    void shutdownRunnersGivesUpAfterTimeout() {
+        final var streams = mock(Runner.class);
+        final var neverDone = new CompletableFuture<Void>();
+
+        final var start = System.nanoTime();
+        assertTimeoutPreemptively(Duration.ofSeconds(5),
+                () -> KSMLRunner.shutdownRunners(null, streams, neverDone, Duration.ofMillis(200)));
+        verify(streams).stop();
+        // It must wait the full timeout, not return at once
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isGreaterThanOrEqualTo(Duration.ofMillis(200));
+    }
+
+    // ---- metricLabels --------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("metricLabels takes the labels of the streams runner")
+    void metricLabelsOfStreamsRunner() {
+        final var streams = mock(KafkaStreamsRunner.class);
+        final var labels = new StreamsMetricLabels("orders-app", null, ProcessorNodeLabels.EMPTY);
+        when(streams.metricLabels()).thenReturn(labels);
+
+        assertThat(KSMLRunner.metricLabels(streams, Map.of(StreamsConfig.APPLICATION_ID_CONFIG, "other"))).isSameAs(labels);
+    }
+
+    @Test
+    @DisplayName("metricLabels of an app with only producers takes application.id and client.id from the Kafka config")
+    void metricLabelsWithoutPipelines() {
+        assertThat(KSMLRunner.metricLabels(null, Map.of(StreamsConfig.APPLICATION_ID_CONFIG, "orders-app", "client.id", "orders-pod-1")))
+                .isEqualTo(new StreamsMetricLabels("orders-app", "orders-pod-1", ProcessorNodeLabels.EMPTY));
+        assertThat(KSMLRunner.metricLabels(null, Map.of(StreamsConfig.APPLICATION_ID_CONFIG, "orders-app")))
+                .isEqualTo(new StreamsMetricLabels("orders-app", null, ProcessorNodeLabels.EMPTY));
+    }
+
+    // ---- runRunners ----------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("runRunners propagates a streams runner failure and shuts down its runner threads")
+    void runRunnersShutsDownRunnerThreadsOnFailure() {
+        final var streams = mock(KafkaStreamsRunner.class);
+        final var runnerThread = new AtomicReference<Thread>();
+        doAnswer(_ -> {
+            runnerThread.set(Thread.currentThread());
+            throw new RunnerException("Kafka Streams is in a failed state");
+        }).when(streams).run();
+
+        assertThatThrownBy(() -> KSMLRunner.runRunners(null, streams, null, new PrometheusConfig(), StreamsMetricLabels.EMPTY, Duration.ZERO))
+                .hasRootCauseInstanceOf(RunnerException.class);
+
+        // A lingering non-daemon runner thread keeps the JVM alive after a failure
+        assertThat(runnerThread.get()).isNotNull();
+        Awaitility.await("runner thread terminates")
+                .atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> assertThat(runnerThread.get().isAlive()).isFalse());
+    }
+
     // ---- stopOtherOnFailure --------------------------------------------------------------------
 
     @Test
@@ -328,17 +488,10 @@ class KSMLRunnerHelpersTest {
 
     // ---- runner / rest-server factories --------------------------------------------------------
 
-    private static KSMLRunnerConfig runnerConfig() {
-        final var config = new KSMLRunnerConfig();
-        config.setKafkaConfig(new KSMLRunnerConfig.KafkaConfig());
-        config.setKsmlConfig(new KSMLConfig());
-        return config;
-    }
-
     @Test
     @DisplayName("createProducerRunner returns null when there are no producer definitions")
     void createProducerRunnerNullWhenEmpty() {
-        assertThat(KSMLRunner.createProducerRunner(Map.of(), runnerConfig(), new KSMLConfig())).isNull();
+        assertThat(KSMLRunner.createProducerRunner(Map.of(), Map.of(), new KSMLConfig())).isNull();
     }
 
     @Test
@@ -346,7 +499,7 @@ class KSMLRunnerHelpersTest {
     void createProducerRunnerBuildsRunner() {
         final var definitions = Map.of("ns", mock(TopologyDefinition.class));
 
-        final var runner = KSMLRunner.createProducerRunner(definitions, runnerConfig(), new KSMLConfig());
+        final var runner = KSMLRunner.createProducerRunner(definitions, Map.of(), new KSMLConfig());
 
         assertThat(runner).isNotNull();
         assertThat(runner.getState()).isEqualTo(Runner.State.CREATED);
@@ -355,7 +508,20 @@ class KSMLRunnerHelpersTest {
     @Test
     @DisplayName("createStreamsRunner returns null when there are no pipeline definitions")
     void createStreamsRunnerNullWhenEmpty() {
-        assertThat(KSMLRunner.createStreamsRunner(Map.of(), runnerConfig(), new KSMLConfig())).isNull();
+        assertThat(KSMLRunner.createStreamsRunner(Map.of(), Map.of(), new KSMLConfig())).isNull();
+    }
+
+    @Test
+    @DisplayName("createStreamsRunner gives the Kafka config to the runner")
+    void createStreamsRunnerUsesGivenKafkaConfig() {
+        final var definitions = Map.of("ns", mock(TopologyDefinition.class));
+        final var kafkaConfig = Map.of("bootstrap.servers", "localhost:9092");
+        final var ksmlConfig = new KSMLConfig();
+
+        // The config has no application.id, so the runner can only fail on it when it got this config
+        assertThatThrownBy(() -> KSMLRunner.createStreamsRunner(definitions, kafkaConfig, ksmlConfig))
+                .isInstanceOf(org.apache.kafka.common.config.ConfigException.class)
+                .hasMessageContaining("application.id");
     }
 
     @Test

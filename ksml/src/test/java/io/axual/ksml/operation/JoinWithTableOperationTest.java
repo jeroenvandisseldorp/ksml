@@ -40,7 +40,7 @@ import io.axual.ksml.type.UserType;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import java.util.function.Function;
+import java.util.function.BiFunction;
 
 import static io.axual.ksml.operation.OperationTestSupport.foreignKeyExtractor;
 import static io.axual.ksml.operation.OperationTestSupport.genericFunction;
@@ -99,7 +99,7 @@ class JoinWithTableOperationTest extends OperationTestBase {
 
         assertThat(operation.apply(input, mockContext())).isInstanceOf(KTableWrapper.class);
         // Foreign-key join without a store, so no Materialized, no partitioners.
-        verify(table).join(any(KTable.class), any(Function.class), any(ValueJoiner.class), any(TableJoined.class));
+        verify(table).join(any(KTable.class), any(BiFunction.class), any(ValueJoiner.class), any(TableJoined.class));
     }
 
     @Test
@@ -114,7 +114,7 @@ class JoinWithTableOperationTest extends OperationTestBase {
 
         assertThat(operation.apply(input, mockContext())).isInstanceOf(KTableWrapper.class);
         // Foreign-key join with a materialized store and both partitioners.
-        verify(table).join(any(KTable.class), any(Function.class), any(ValueJoiner.class), any(TableJoined.class), any(Materialized.class));
+        verify(table).join(any(KTable.class), any(BiFunction.class), any(ValueJoiner.class), any(TableJoined.class), any(Materialized.class));
     }
 
     @Test

@@ -39,7 +39,7 @@ public class TransformKeyValueProcessor extends OperationProcessor {
     }
 
     @Override
-    public void process(@Nonnull Record<Object, Object> rec) {
+    protected void processRecord(@Nonnull Record<Object, Object> rec) {
         var kv = action.apply(stores, rec);
         if (kv != null)
             context.forward(rec.withKey(kv.key).withValue(kv.value));

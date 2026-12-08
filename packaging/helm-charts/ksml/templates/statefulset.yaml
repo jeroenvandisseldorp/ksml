@@ -69,6 +69,9 @@ spec:
               value: "$(KSML_K8S_POD_NAME)"
             - name: LOGBACK_CONFIGURATION_FILE
               value: {{ .Values.logging.configFile | quote }}
+          {{- with (include "ksml.env" .) }}
+            {{- . | nindent 12 }}
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -78,6 +81,8 @@ spec:
               mountPath: /ksml-logging
             - name: ksml-store
               mountPath: /ksml-store
+            - name: ksml-tmp
+              mountPath: /tmp
           {{- with .Values.volumeMounts }}
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -90,9 +95,19 @@ spec:
             name: {{ include "ksml.fullname" . }}-logging
         {{- if not .Values.store.spec }}
         - name: ksml-store
+          {{- with dig "emptyDir" "sizeLimit" "" .Values.store }}
           emptyDir:
-            sizeLimit: 10Mi
+            sizeLimit: {{ . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
         {{- end }}
+        - name: ksml-tmp
+          emptyDir:
+            medium: Memory
+            {{- with dig "sizeLimit" "" .Values.tmp }}
+            sizeLimit: {{ . }}
+            {{- end }}
       {{- with .Values.volumes }}
         {{- toYaml . | nindent 8 }}
       {{- end }}

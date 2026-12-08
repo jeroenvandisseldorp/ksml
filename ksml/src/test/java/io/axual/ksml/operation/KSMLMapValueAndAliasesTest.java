@@ -22,6 +22,7 @@ package io.axual.ksml.operation;
 
 import io.axual.ksml.testutil.KSMLTopic;
 import io.axual.ksml.testutil.KSMLTopologyTest;
+import io.stoatflow.core.state.KeyValue;
 import io.stoatflow.testutils.TestInputTopic;
 import io.stoatflow.testutils.TestOutputTopic;
 import lombok.extern.slf4j.Slf4j;
@@ -45,6 +46,12 @@ public class KSMLMapValueAndAliasesTest {
 
     @KSMLTopic(topic = "output_topic")
     TestOutputTopic<String, String> outputTopic;
+
+    @KSMLTopic(topic = "json_input_topic")
+    TestInputTopic<String, String> jsonInputTopic;
+
+    @KSMLTopic(topic = "count_topic", valueSerde = KSMLTopic.SerdeType.LONG)
+    TestOutputTopic<String, Long> countTopic;
 
     List<GenericRecord> inputs = List.of(
             SensorData.builder().city("AMS").type(HUMIDITY).unit("%").value("80").build().toRecord(),
@@ -75,6 +82,18 @@ public class KSMLMapValueAndAliasesTest {
         assertThat(keyValues.get(2).value).isEqualTo("TEMPERATURE 25");
         assertThat(keyValues.get(3).value).isEqualTo("TEMPERATURE 27");
     }
+
+    @KSMLTopologyTest(topologies = {"pipelines/test-mapvalues-none.yaml", "pipelines/test-transformvalue-table-none.yaml"})
+    @DisplayName("A mapper that returns None gives a tombstone, on a stream and on a table")
+    void testMapperNoneIsTombstone() {
+        // given that the mapper returns None for an amount of 0
+        jsonInputTopic.pipeInput("a", "{\"amount\": 1}");
+        jsonInputTopic.pipeInput("a", "{\"amount\": 0}");
+        jsonInputTopic.pipeInput("a", "{\"amount\": 2}");
+
+        // the None is a tombstone (on a table: it deletes the row), so the count skips it
+        assertThat(countTopic.readKeyValuesToList()).containsExactly(
+                new KeyValue<>("a", 1L),
+                new KeyValue<>("a", 2L));
+    }
 }
-
-

@@ -202,6 +202,23 @@
       "title" : "AggregatorDefinitionWithImplicitStoreType",
       "type" : "object"
     },
+    "BranchDefinitionNested" : {
+      "additionalProperties" : true,
+      "description" : "Defines a branch inside a branch. Its sub-pipeline has the same fields as a pipeline, without \"from\"",
+      "properties" : {
+        "if" : {
+          "anyOf" : [ {
+            "type" : "string"
+          }, {
+            "$ref" : "#/$defs/PredicateDefinitionWithImplicitStoreType",
+            "type" : "object"
+          } ],
+          "description" : "*(optional)* Defines the condition under which messages get sent down this branch"
+        }
+      },
+      "title" : "BranchDefinitionNested",
+      "type" : "object"
+    },
     "BranchDefinitionWithPipeline" : {
       "additionalProperties" : false,
       "description" : "Defines a branch with sub-pipeline in a BranchOperation",
@@ -213,7 +230,7 @@
         "branch" : {
           "description" : "*(optional)* Defines a single branch, consisting of a condition and a pipeline to execute for messages that fulfil the predicate",
           "items" : {
-            "$ref" : "#/$defs/StringOrInlinePredicateDefinitionWithImplicitStoreType",
+            "$ref" : "#/$defs/BranchDefinitionNested",
             "type" : "object"
           },
           "type" : "array"
@@ -325,6 +342,9 @@
               "type" : "object"
             }, {
               "$ref" : "#/$defs/PeekOperation",
+              "type" : "object"
+            }, {
+              "$ref" : "#/$defs/PunctuateOperation",
               "type" : "object"
             }, {
               "$ref" : "#/$defs/ReduceOperationWithAdderAndSubtractor",
@@ -1435,7 +1455,7 @@
             "$ref" : "#/$defs/ForeignKeyExtractorDefinitionWithImplicitStoreType",
             "type" : "object"
           } ],
-          "description" : "*(optional)* A function that gets the key of the join table from a value of the input table. Only when the input is a table"
+          "description" : "*(optional)* A function that gets the key of the join table from a record (value, optionally key) of the input table. Only when the input is a table"
         },
         "grace" : {
           "anyOf" : [ {
@@ -1897,7 +1917,7 @@
       "description" : "Definition of a keyValue state store",
       "properties" : {
         "caching" : {
-          "description" : "*(optional)* \"true\" if changed to the keyValue store need to be buffered and periodically released, \"false\" to emit all changes directly",
+          "description" : "*(optional)* \"true\" if changes to the keyValue store need to be buffered and periodically released, \"false\" to emit all changes directly. Defaults to \"true\" when an operation materializes the store, and to \"false\" when functions use it",
           "type" : "boolean"
         },
         "historyRetention" : {
@@ -1913,7 +1933,7 @@
           "type" : "string"
         },
         "logging" : {
-          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this keyValue store, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this keyValue store, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "name" : {
@@ -1921,7 +1941,7 @@
           "type" : "string"
         },
         "persistent" : {
-          "description" : "*(optional)* \"true\" if this keyValue store needs to be stored on disk, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if this keyValue store needs to be stored on disk, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "segmentInterval" : {
@@ -1933,7 +1953,7 @@
           "description" : "*(optional)* Size of segments for storing old record versions (must be positive). Old record versions for the same key in a single segment are stored (updated and accessed) together. The only impact of this parameter is performance. If segments are large and a workload results in many record versions for the same key being collected in a single segment, performance may degrade as a result. On the other hand, historical reads (which access older segments) and out-of-order writes may slow down if there are too many segments."
         },
         "timestamped" : {
-          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "type" : {
@@ -1958,7 +1978,7 @@
       "description" : "Definition of a keyValue state store",
       "properties" : {
         "caching" : {
-          "description" : "*(optional)* \"true\" if changed to the keyValue store need to be buffered and periodically released, \"false\" to emit all changes directly",
+          "description" : "*(optional)* \"true\" if changes to the keyValue store need to be buffered and periodically released, \"false\" to emit all changes directly. Defaults to \"true\" when an operation materializes the store, and to \"false\" when functions use it",
           "type" : "boolean"
         },
         "historyRetention" : {
@@ -1970,7 +1990,7 @@
           "description" : "*(optional)* (Versioned only) The duration for which old record versions are available for query (cannot be negative)"
         },
         "logging" : {
-          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this keyValue store, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this keyValue store, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "name" : {
@@ -1978,7 +1998,7 @@
           "type" : "string"
         },
         "persistent" : {
-          "description" : "*(optional)* \"true\" if this keyValue store needs to be stored on disk, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if this keyValue store needs to be stored on disk, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "segmentInterval" : {
@@ -1990,7 +2010,7 @@
           "description" : "*(optional)* Size of segments for storing old record versions (must be positive). Old record versions for the same key in a single segment are stored (updated and accessed) together. The only impact of this parameter is performance. If segments are large and a workload results in many record versions for the same key being collected in a single segment, performance may degrade as a result. On the other hand, historical reads (which access older segments) and out-of-order writes may slow down if there are too many segments."
         },
         "timestamped" : {
-          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "type" : {
@@ -2011,7 +2031,7 @@
       "description" : "Definition of a keyValue state store",
       "properties" : {
         "caching" : {
-          "description" : "*(optional)* \"true\" if changed to the keyValue store need to be buffered and periodically released, \"false\" to emit all changes directly",
+          "description" : "*(optional)* \"true\" if changes to the keyValue store need to be buffered and periodically released, \"false\" to emit all changes directly. Defaults to \"true\" when an operation materializes the store, and to \"false\" when functions use it",
           "type" : "boolean"
         },
         "historyRetention" : {
@@ -2023,7 +2043,7 @@
           "description" : "*(optional)* (Versioned only) The duration for which old record versions are available for query (cannot be negative)"
         },
         "logging" : {
-          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this keyValue store, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this keyValue store, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "name" : {
@@ -2031,7 +2051,7 @@
           "type" : "string"
         },
         "persistent" : {
-          "description" : "*(optional)* \"true\" if this keyValue store needs to be stored on disk, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if this keyValue store needs to be stored on disk, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "segmentInterval" : {
@@ -2043,7 +2063,7 @@
           "description" : "*(optional)* Size of segments for storing old record versions (must be positive). Old record versions for the same key in a single segment are stored (updated and accessed) together. The only impact of this parameter is performance. If segments are large and a workload results in many record versions for the same key being collected in a single segment, performance may degrade as a result. On the other hand, historical reads (which access older segments) and out-of-order writes may slow down if there are too many segments."
         },
         "timestamped" : {
-          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "type" : {
@@ -2599,7 +2619,7 @@
             "$ref" : "#/$defs/ForeignKeyExtractorDefinitionWithImplicitStoreType",
             "type" : "object"
           } ],
-          "description" : "*(optional)* A function that gets the key of the join table from a value of the input table. Only when the input is a table"
+          "description" : "*(optional)* A function that gets the key of the join table from a record (value, optionally key) of the input table. Only when the input is a table"
         },
         "grace" : {
           "anyOf" : [ {
@@ -3242,6 +3262,9 @@
               "$ref" : "#/$defs/PeekOperation",
               "type" : "object"
             }, {
+              "$ref" : "#/$defs/PunctuateOperation",
+              "type" : "object"
+            }, {
               "$ref" : "#/$defs/ReduceOperationWithAdderAndSubtractor",
               "type" : "object"
             }, {
@@ -3530,6 +3553,183 @@
       "title" : "ProducerDefinition",
       "type" : "object"
     },
+    "PunctuateOperation" : {
+      "additionalProperties" : false,
+      "description" : "Run a punctuator on a schedule, which can forward records to the next operation; records from the stream pass unchanged",
+      "properties" : {
+        "interval" : {
+          "anyOf" : [ {
+            "type" : "integer"
+          }, {
+            "type" : "string"
+          } ],
+          "description" : "The time between two punctuations, at least 1 millisecond"
+        },
+        "name" : {
+          "description" : "*(optional)* The name of the operation processor",
+          "type" : "string"
+        },
+        "punctuationType" : {
+          "description" : "The time that schedules the punctuator: wallClockTime (system time, also without input) or streamTime (record timestamps)",
+          "enum" : [ "wallClockTime", "streamTime" ]
+        },
+        "punctuator" : {
+          "anyOf" : [ {
+            "type" : "string"
+          }, {
+            "$ref" : "#/$defs/PunctuatorDefinitionWithImplicitStoreType",
+            "type" : "object"
+          } ],
+          "description" : "The function that is called on each punctuation"
+        },
+        "type" : {
+          "description" : "The type of the operation",
+          "enum" : [ "punctuate" ]
+        }
+      },
+      "required" : [ "interval", "punctuationType", "punctuator", "type" ],
+      "title" : "PunctuateOperation",
+      "type" : "object"
+    },
+    "PunctuatorDefinition" : {
+      "additionalProperties" : false,
+      "description" : "Defines a punctuator function, that gets injected into the Kafka Streams topology",
+      "properties" : {
+        "code" : {
+          "anyOf" : [ {
+            "type" : "boolean"
+          }, {
+            "type" : "integer"
+          }, {
+            "type" : "number"
+          }, {
+            "type" : "string"
+          } ],
+          "description" : "*(optional)* The (multiline) code of the punctuator."
+        },
+        "expression" : {
+          "anyOf" : [ {
+            "type" : "boolean"
+          }, {
+            "type" : "integer"
+          }, {
+            "type" : "number"
+          }, {
+            "type" : "string"
+          } ],
+          "description" : "*(optional)* The (multiline) expression returned by the punctuator. Used as an alternative for 'return' statements in the code."
+        },
+        "globalCode" : {
+          "anyOf" : [ {
+            "type" : "boolean"
+          }, {
+            "type" : "integer"
+          }, {
+            "type" : "number"
+          }, {
+            "type" : "string"
+          } ],
+          "description" : "*(optional)* Global (multiline) code that gets loaded into the Python context outside of the punctuator. Can be used for defining eg. global variables."
+        },
+        "name" : {
+          "description" : "*(optional)* The name of the punctuator. If this field is not defined, then the name is derived from the context.",
+          "type" : "string"
+        },
+        "parameters" : {
+          "description" : "*(optional)* A list of parameters to be passed into the punctuator",
+          "items" : {
+            "$ref" : "#/$defs/ParameterDefinition",
+            "type" : "object"
+          },
+          "type" : "array"
+        },
+        "resultType" : {
+          "description" : "*(optional)* The data type returned by the punctuator. Only required for function types, which are not pre-defined.",
+          "type" : "string"
+        },
+        "stores" : {
+          "description" : "*(optional)* A list of store names that the punctuator uses. Only required if the function wants to use a state store.",
+          "items" : {
+            "type" : "string"
+          },
+          "type" : "array"
+        },
+        "type" : {
+          "description" : "The type of the function",
+          "enum" : [ "punctuator" ]
+        }
+      },
+      "required" : [ "type" ],
+      "title" : "PunctuatorDefinition",
+      "type" : "object"
+    },
+    "PunctuatorDefinitionWithImplicitStoreType" : {
+      "additionalProperties" : false,
+      "description" : "Defines a punctuator function, that gets injected into the Kafka Streams topology",
+      "properties" : {
+        "code" : {
+          "anyOf" : [ {
+            "type" : "boolean"
+          }, {
+            "type" : "integer"
+          }, {
+            "type" : "number"
+          }, {
+            "type" : "string"
+          } ],
+          "description" : "*(optional)* The (multiline) code of the punctuator."
+        },
+        "expression" : {
+          "anyOf" : [ {
+            "type" : "boolean"
+          }, {
+            "type" : "integer"
+          }, {
+            "type" : "number"
+          }, {
+            "type" : "string"
+          } ],
+          "description" : "*(optional)* The (multiline) expression returned by the punctuator. Used as an alternative for 'return' statements in the code."
+        },
+        "globalCode" : {
+          "anyOf" : [ {
+            "type" : "boolean"
+          }, {
+            "type" : "integer"
+          }, {
+            "type" : "number"
+          }, {
+            "type" : "string"
+          } ],
+          "description" : "*(optional)* Global (multiline) code that gets loaded into the Python context outside of the punctuator. Can be used for defining eg. global variables."
+        },
+        "name" : {
+          "description" : "*(optional)* The name of the punctuator. If this field is not defined, then the name is derived from the context.",
+          "type" : "string"
+        },
+        "parameters" : {
+          "description" : "*(optional)* A list of parameters to be passed into the punctuator",
+          "items" : {
+            "$ref" : "#/$defs/ParameterDefinition",
+            "type" : "object"
+          },
+          "type" : "array"
+        },
+        "resultType" : {
+          "description" : "*(optional)* The data type returned by the punctuator. Only required for function types, which are not pre-defined.",
+          "type" : "string"
+        },
+        "stores" : {
+          "description" : "*(optional)* A list of store names that the punctuator uses. Only required if the function wants to use a state store.",
+          "items" : {
+            "type" : "string"
+          },
+          "type" : "array"
+        }
+      },
+      "title" : "PunctuatorDefinitionWithImplicitStoreType",
+      "type" : "object"
+    },
     "ReduceOperationWithAdderAndSubtractor" : {
       "additionalProperties" : false,
       "description" : "Operation to reduce a series of records into a single aggregate result",
@@ -3775,7 +3975,7 @@
       "description" : "Definition of a session state store",
       "properties" : {
         "caching" : {
-          "description" : "*(optional)* \"true\" if changed to the session store need to be buffered and periodically released, \"false\" to emit all changes directly",
+          "description" : "*(optional)* \"true\" if changes to the session store need to be buffered and periodically released, \"false\" to emit all changes directly. Defaults to \"true\" when an operation materializes the store, and to \"false\" when functions use it",
           "type" : "boolean"
         },
         "keyType" : {
@@ -3783,7 +3983,7 @@
           "type" : "string"
         },
         "logging" : {
-          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this session store, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this session store, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "name" : {
@@ -3791,7 +3991,7 @@
           "type" : "string"
         },
         "persistent" : {
-          "description" : "*(optional)* \"true\" if this session store needs to be stored on disk, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if this session store needs to be stored on disk, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "retention" : {
@@ -3803,7 +4003,7 @@
           "description" : "*(optional)* The duration for which elements in the session store are retained"
         },
         "timestamped" : {
-          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise",
+          "description" : "*(optional)* Has no effect: session stores are not timestamped. \"true\" logs a warning",
           "type" : "boolean"
         },
         "type" : {
@@ -3824,11 +4024,11 @@
       "description" : "Definition of a session state store",
       "properties" : {
         "caching" : {
-          "description" : "*(optional)* \"true\" if changed to the session store need to be buffered and periodically released, \"false\" to emit all changes directly",
+          "description" : "*(optional)* \"true\" if changes to the session store need to be buffered and periodically released, \"false\" to emit all changes directly. Defaults to \"true\" when an operation materializes the store, and to \"false\" when functions use it",
           "type" : "boolean"
         },
         "logging" : {
-          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this session store, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this session store, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "name" : {
@@ -3836,7 +4036,7 @@
           "type" : "string"
         },
         "persistent" : {
-          "description" : "*(optional)* \"true\" if this session store needs to be stored on disk, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if this session store needs to be stored on disk, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "retention" : {
@@ -3848,7 +4048,7 @@
           "description" : "*(optional)* The duration for which elements in the session store are retained"
         },
         "timestamped" : {
-          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise",
+          "description" : "*(optional)* Has no effect: session stores are not timestamped. \"true\" logs a warning",
           "type" : "boolean"
         },
         "type" : {
@@ -4047,23 +4247,6 @@
         }
       },
       "title" : "StreamPartitionerDefinitionWithImplicitStoreType",
-      "type" : "object"
-    },
-    "StringOrInlinePredicateDefinitionWithImplicitStoreType" : {
-      "additionalProperties" : false,
-      "description" : "Defines the condition under which messages get sent down this branch",
-      "properties" : {
-        "if" : {
-          "anyOf" : [ {
-            "type" : "string"
-          }, {
-            "$ref" : "#/$defs/PredicateDefinitionWithImplicitStoreType",
-            "type" : "object"
-          } ],
-          "description" : "*(optional)* Defines the condition under which messages get sent down this branch"
-        }
-      },
-      "title" : "StringOrInlinePredicateDefinitionWithImplicitStoreType",
       "type" : "object"
     },
     "SuppressOperationUntilTimeLimit" : {
@@ -5240,7 +5423,7 @@
       "description" : "Definition of a window state store",
       "properties" : {
         "caching" : {
-          "description" : "*(optional)* \"true\" if changed to the window store need to be buffered and periodically released, \"false\" to emit all changes directly",
+          "description" : "*(optional)* \"true\" if changes to the window store need to be buffered and periodically released, \"false\" to emit all changes directly. Defaults to \"true\" when an operation materializes the store, and to \"false\" when functions use it",
           "type" : "boolean"
         },
         "keyType" : {
@@ -5248,7 +5431,7 @@
           "type" : "string"
         },
         "logging" : {
-          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this window store, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this window store, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "name" : {
@@ -5256,7 +5439,7 @@
           "type" : "string"
         },
         "persistent" : {
-          "description" : "*(optional)* \"true\" if this window store needs to be stored on disk, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if this window store needs to be stored on disk, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "retainDuplicates" : {
@@ -5272,7 +5455,7 @@
           "description" : "*(optional)* The duration for which elements in the window store are retained"
         },
         "timestamped" : {
-          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "type" : {
@@ -5301,11 +5484,11 @@
       "description" : "Definition of a window state store",
       "properties" : {
         "caching" : {
-          "description" : "*(optional)* \"true\" if changed to the window store need to be buffered and periodically released, \"false\" to emit all changes directly",
+          "description" : "*(optional)* \"true\" if changes to the window store need to be buffered and periodically released, \"false\" to emit all changes directly. Defaults to \"true\" when an operation materializes the store, and to \"false\" when functions use it",
           "type" : "boolean"
         },
         "logging" : {
-          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this window store, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this window store, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "name" : {
@@ -5313,7 +5496,7 @@
           "type" : "string"
         },
         "persistent" : {
-          "description" : "*(optional)* \"true\" if this window store needs to be stored on disk, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if this window store needs to be stored on disk, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "retainDuplicates" : {
@@ -5329,7 +5512,7 @@
           "description" : "*(optional)* The duration for which elements in the window store are retained"
         },
         "timestamped" : {
-          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "type" : {
@@ -5354,11 +5537,11 @@
       "description" : "Definition of a window state store",
       "properties" : {
         "caching" : {
-          "description" : "*(optional)* \"true\" if changed to the window store need to be buffered and periodically released, \"false\" to emit all changes directly",
+          "description" : "*(optional)* \"true\" if changes to the window store need to be buffered and periodically released, \"false\" to emit all changes directly. Defaults to \"true\" when an operation materializes the store, and to \"false\" when functions use it",
           "type" : "boolean"
         },
         "logging" : {
-          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this window store, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if a changelog topic should be set up on Kafka for this window store, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "name" : {
@@ -5366,7 +5549,7 @@
           "type" : "string"
         },
         "persistent" : {
-          "description" : "*(optional)* \"true\" if this window store needs to be stored on disk, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if this window store needs to be stored on disk, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "retainDuplicates" : {
@@ -5382,7 +5565,7 @@
           "description" : "*(optional)* The duration for which elements in the window store are retained"
         },
         "timestamped" : {
-          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise",
+          "description" : "*(optional)* \"true\" if elements in the store are timestamped, \"false\" otherwise. Defaults to \"true\"",
           "type" : "boolean"
         },
         "type" : {
@@ -5406,6 +5589,10 @@
   "additionalProperties" : false,
   "description" : "KSML definition",
   "properties" : {
+    "description" : {
+      "description" : "*(optional)* The description of the topology",
+      "type" : "string"
+    },
     "functions" : {
       "additionalProperties" : {
         "anyOf" : [ {
@@ -5454,6 +5641,9 @@
           "$ref" : "#/$defs/PredicateDefinition",
           "type" : "object"
         }, {
+          "$ref" : "#/$defs/PunctuatorDefinition",
+          "type" : "object"
+        }, {
           "$ref" : "#/$defs/ReducerDefinition",
           "type" : "object"
         }, {
@@ -5483,6 +5673,10 @@
       },
       "description" : "*(optional)* GlobalTables that can be referenced in producers and pipelines",
       "type" : "object"
+    },
+    "name" : {
+      "description" : "*(optional)* The name of the topology",
+      "type" : "string"
     },
     "pipelines" : {
       "additionalProperties" : {
@@ -5531,6 +5725,10 @@
       },
       "description" : "*(optional)* Tables that can be referenced in producers and pipelines",
       "type" : "object"
+    },
+    "version" : {
+      "description" : "*(optional)* The version of the topology",
+      "type" : "string"
     }
   },
   "title" : "TopologyDefinition",

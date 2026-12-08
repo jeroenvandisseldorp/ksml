@@ -10,7 +10,7 @@ Understanding the different types of operations and when to use them is crucial 
 
 ## Operations Overview
 
-KSML supports 30 operations for stream processing. Each operation serves a specific purpose in transforming, filtering, aggregating, or routing data:
+KSML supports 31 operations for stream processing. Each operation serves a specific purpose in transforming, filtering, aggregating, or routing data:
 
 | Operation | Purpose | Common Use Cases |
 |-----------|---------|------------------|
@@ -61,6 +61,7 @@ KSML supports 30 operations for stream processing. Each operation serves a speci
 | **Control Flow Operations** | | |
 | [branch](#branch) | Split stream into multiple branches | Conditional routing |
 | [peek](#peek) | Observe records without modification | Logging, debugging |
+| [punctuate](#punctuate) | Run a function on a schedule | Emit or clean up state periodically |
 
 ## Choosing the Right Operation
 
@@ -208,7 +209,7 @@ The `mapper` can be defined using:
 #### Example
 
 ```yaml
---8<-- "docs-examples/reference/operations/selectkey-processor.yaml:16:18"
+--8<-- "docs-examples/reference/operations/selectkey-processor.yaml:16:19"
 ```
 
 This example demonstrates changing the key from session_id to user_id for better data organization:
@@ -392,13 +393,16 @@ Groups records by a new key derived from the record.
 
 #### Parameters
 
-| Parameter     | Type   | Required | Description                         |
-|---------------|--------|----------|-------------------------------------|
-| `keySelector` | Object | Yes      | Specifies how to select the new key |
+| Parameter | Type   | Required | Description                         |
+|-----------|--------|----------|-------------------------------------|
+| `mapper`  | Object | Yes      | Specifies how to select the new key |
 
-The `keySelector` can be defined using:
+The `mapper` can be defined using:
 - `expression`: A simple expression returning the grouping key
 - `code`: A Python code block returning the grouping key
+
+A `mapper` that returns `None` gives a `null` key, so the next `count`, `reduce` or `aggregate` skips the record, like
+in Kafka Streams.
 
 #### Example
 
@@ -418,6 +422,8 @@ Groups records by their existing key for subsequent aggregation operations.
 
 None. This operation is typically followed by an aggregation operation.
 
+A record with a `null` key is skipped by the next `count`, `reduce` or `aggregate`, like in Kafka Streams.
+
 #### Example
 
 ```yaml
@@ -431,6 +437,8 @@ None. This operation is typically followed by an aggregation operation.
 ### `repartition`
 
 Redistributes records across partitions, optionally using custom partitioning logic. This operation allows you to control data distribution for performance optimization or to meet specific processing requirements.
+
+Records with a `null` key are dropped without a log line, as in Kafka Streams.
 
 #### Parameters
 
@@ -525,10 +533,14 @@ The `initializer`, `aggregator` and `merger` can be defined using:
 - `expression`: A simple expression
 - `code`: A Python code block
 
+A record with a `null` key or a `null` value (a tombstone) is skipped, like in Kafka Streams: the `aggregator` is not
+called for it. An `aggregator` that returns `None` deletes the key from the store. See
+[Tombstones and `None`](function-reference.md#tombstones-and-none).
+
 #### Example
 
 ```yaml
---8<-- "docs-examples/intermediate-tutorial/aggregations/processor-sales-analytics.yaml:91:97"
+--8<-- "docs-examples/intermediate-tutorial/aggregations/processor-sales-analytics.yaml:87:95"
 ```
 
 **Full example for `aggregate`**:
@@ -577,6 +589,8 @@ Counts the number of records for each key.
 
 None.
 
+A record with a `null` key or a `null` value (a tombstone) is not counted, like in Kafka Streams.
+
 #### Example
 
 ```yaml
@@ -602,6 +616,10 @@ The `reducer` can be defined using:
 - `expression`: A simple expression
 - `code`: A Python code block
 
+A record with a `null` key or a `null` value (a tombstone) is skipped, like in Kafka Streams: the `reducer` is not
+called for it. A `reducer` that returns `None` deletes the key from the store. See
+[Tombstones and `None`](function-reference.md#tombstones-and-none).
+
 #### Example
 
 ```yaml
@@ -618,6 +636,28 @@ Join operations combine data from multiple streams or tables based on matching k
 
 The stream or table to join with can be defined under `streams` or `tables`, or be the result of an earlier pipeline in the same definition file, saved with `as`. A `globalTable` must always be defined under `globalTables`, because Kafka Streams can not make a GlobalKTable from a pipeline result. See [Joining with the Result of Another Pipeline](../tutorials/intermediate/joins.md#joining-with-the-result-of-another-pipeline).
 
+### Tombstones in joins
+
+A tombstone is a record with a `null` value: a delete. Joins handle tombstones and `None` like Kafka Streams:
+
+| Join                       | Tombstone, empty value or `None`           | Result                                                                                   |
+|----------------------------|--------------------------------------------|------------------------------------------------------------------------------------------|
+| Two streams                | Tombstone on either stream                 | The record is skipped, also in `leftJoin` and `outerJoin`                                |
+| Stream with a table        | Tombstone on the stream                    | The record is skipped                                                                    |
+| Stream with a table        | Tombstone on the table                     | Later stream records find no row: `join` skips them, `leftJoin` gets `None` for `value2` |
+| Stream with a table        | Empty value on the table (`json` or union) | The row stays, with the value `None`: `join` and `leftJoin` get `None` for `value2`      |
+| Stream with a global table | Tombstone on the stream                    | The record is skipped                                                                    |
+| Stream with a global table | The `mapper` returns `None`                | Nothing to look up: `join` skips the record, `leftJoin` gets `None` for `value2`         |
+| Two tables (`join`)        | Tombstone on one side                      | The joined row is deleted                                                                |
+| Two tables (`leftJoin`)    | Tombstone on the left                      | The joined row is deleted                                                                |
+| Two tables (`leftJoin`)    | Tombstone on the right                     | `value2` is `None`                                                                       |
+| Two tables (`outerJoin`)   | Tombstone on one side                      | The deleted side is `None`. The row is deleted when both sides are gone                  |
+| Foreign-key join           | Tombstone on the input table               | The joined row is deleted. The `foreignKeyExtractor` gets the old value                  |
+| Foreign-key join           | Tombstone on the joined table              | `join` deletes the joined rows, `leftJoin` gets `None` for `value2`                      |
+| Foreign-key join           | The `foreignKeyExtractor` returns `None`   | `join` leaves the row out, `leftJoin` joins it with `None`                               |
+
+A `valueJoiner` that returns `None` gives a tombstone. See [Tombstones and `None`](function-reference.md#tombstones-and-none).
+
 ### `join`
 
 Performs an inner join with a stream, table or global table.
@@ -633,7 +673,7 @@ Performs an inner join with a stream, table or global table.
 | `valueJoiner`    | Object   | Yes      | Function that defines how to combine values from both sides          |
 | `timeDifference` | Duration | No       | The time difference for the join window (for stream-stream joins)    |
 | `grace`          | Duration | No       | Grace period for late-arriving data (for stream-stream joins)        |
-| `foreignKeyExtractor` | Object | No  | Gets the key of `table` from a value of the input. Only when the input is a table |
+| `foreignKeyExtractor` | Object | No  | Gets the key of `table` from a record (value, optionally key) of the input. Only when the input is a table |
 | `partitioner`    | String   | No       | Only with `foreignKeyExtractor`, ignored in other joins: partitions by the key of the input table. Gets no value |
 | `otherPartitioner` | String | No       | Only with `foreignKeyExtractor`, ignored in other joins: partitions by the key of the join table. Gets no value |
 
@@ -664,9 +704,9 @@ Performs a left join with a stream, table or global table.
 | `valueJoiner`    | Object   | Yes      | Function that defines how to combine values from both sides          |
 | `timeDifference` | Duration | No       | The time difference for the join window (for stream-stream joins)    |
 | `grace`          | Duration | No       | Grace period for late-arriving data (for stream-stream joins)        |
-| `foreignKeyExtractor` | Object | No  | Gets the key of `table` from a value of the input. Only when the input is a table |
+| `foreignKeyExtractor` | Object | No  | Gets the key of `table` from a record (value, optionally key) of the input. Only when the input is a table |
 | `partitioner`    | String   | No       | Only with `foreignKeyExtractor`, ignored in other joins: partitions by the key of the input table. Gets no value |
-| `otherPartitioner` | String | No       | Only with `foreignKeyExtractor`, ignored in other joins: partitions by the key of the join table. Gets no value |
+| `otherPartitioner` | String | No       | Only with `foreignKeyExtractor`, ignored in other joins: partitions by the key of the join table. Gets no value, and can get `None` as key, for example when a record of the input table is deleted |
 
 *Use exactly one of `stream`, `table` or `globalTable`.
 
@@ -1004,6 +1044,105 @@ The `forEach` can be defined using:
 
 - [Tutorial: Branching](../tutorials/intermediate/branching.md#example-2-multi-condition-data-processing-pipeline)
 
+### `punctuate`
+
+Runs a [punctuator](function-reference.md#punctuator) function on a schedule, like a Kafka Streams `Punctuator`.
+Records that reach the operation pass through unchanged, with the same key, value, timestamp and headers. The
+punctuator can send new records down the pipeline with `context.forward`.
+
+#### Parameters
+
+| Parameter         | Type     | Required | Description                                                                                         |
+|-------------------|----------|----------|-----------------------------------------------------------------------------------------------------|
+| `interval`        | Duration | Yes      | The time between two punctuations, at least 1 millisecond, for example `30s` or `1m`               |
+| `punctuationType` | String   | Yes      | `wallClockTime` or `streamTime`, see below                                                          |
+| `punctuator`      | Object   | Yes      | A [punctuator](function-reference.md#punctuator) function, inline or by name                        |
+| `name`            | String   | No       | The name of the operation                                                                           |
+
+`punctuate` needs a stream as input. After a table, use `toStream` first; it can not follow a grouped or windowed
+stream.
+
+#### Punctuation types
+
+- `wallClockTime`: the punctuator runs when `interval` has passed in system time, also when no records arrive.
+  Calls are at least `interval` apart: Kafka Streams checks the schedule between polls, so a call can be late when
+  the application is busy, and calls that were missed are not made up.
+- `streamTime`: the punctuator runs when the stream time of the task, the highest record timestamp it has seen, has
+  advanced by at least `interval` since the previous call. The first call is made with the first record. Without
+  input records, stream time does not advance and the punctuator is not called.
+
+Kafka Streams schedules the punctuator once for each stream task. With an input topic of 3 partitions, it runs in
+each of the 3 tasks, each with that task's stores.
+
+#### Forwarding records
+
+`context.forward(key, value)` sends a record to the next operation, or, when `punctuate` is the last operation, to
+the end of the pipeline, such as `to`. Later operations process it like a record from the input.
+
+`context.forward(key, value, to="name")` sends the record directly to the operation with that `name`, skipping the
+operations in between. An operation can be a target when it:
+
+- comes after the `punctuate` operation in the same `via` list,
+- has a `name`,
+- takes a stream as input, and
+- does not come after an operation that repartitions (see below).
+
+Operations in other pipelines, inside a `branch`, and the pipeline's `to` can not be a target. A name that is not a
+target raises an error that lists the valid names. The key and value must fit the input types of the target.
+
+!!! warning "A forwarded record can not skip a repartition"
+
+    These operations send records through a repartition topic, so that each key goes to the right task:
+    `repartition`, `groupBy`, `groupByKey`, `toTable`, and `join`, `leftJoin` or `outerJoin` with a stream or table.
+    Operations after them can not be a target of `to`, also when the key and value have the right types. A record
+    that skipped the repartition would be processed by the wrong task, and stateful operations would use the wrong
+    store.
+
+    The repartitioning operation itself can be a target. To reach an operation after it, forward to the
+    repartitioning operation, or to an operation before it, and let the record flow on from there.
+
+Records from the input still pass every operation once.
+
+#### Things to keep in mind
+
+- Because the punctuator can forward any key, Kafka Streams treats the output of `punctuate` as possibly re-keyed,
+  as after `map`. A later `groupByKey` or `join` therefore repartitions.
+- The extra nodes don't change the names of stores and internal topics after `punctuate`. KSML names them after the
+  pipeline, or after the `name` of the step. See [Store Names](state-store-reference.md#store-names).
+- The punctuator runs on the stream thread. No records are processed while it runs, and a long run can exceed
+  `max.poll.interval.ms`. Keep punctuators short, and iterate over stores with the store iterators instead of
+  loading everything at once.
+- An error in the punctuator follows `errorHandling.process`, like an error in any other function. With
+  `stopOnFail` (the default), KSML stops. With `continueOnFail`, an error in the punctuator code skips the rest of
+  that run, and the next run happens as planned. A forwarded record that fails in a later operation is skipped, and
+  the punctuator goes on. The error is logged with the operation name and the punctuation timestamp. Records forwarded
+  before the error stay forwarded.
+
+#### Example
+
+```yaml
+--8<-- "docs-examples/reference/operations/punctuate-processor.yaml:39:57"
+```
+
+??? info "Producer - `punctuate` example (click to expand)"
+
+    ```yaml
+    {% include "../../ksml/src/test/resources/docs-examples/reference/operations/punctuate-producer.yaml" %}
+    ```
+
+??? info "Processor - `punctuate` example (click to expand)"
+
+    ```yaml
+    {% include "../../ksml/src/test/resources/docs-examples/reference/operations/punctuate-processor.yaml" %}
+    ```
+
+**What this example does:**
+
+- The producer generates orders with an amount, keyed by customer
+- The processor adds each amount to the total of the customer in the `totals` store, and does not pass the orders on
+- Every minute, the [punctuator](function-reference.md#punctuator) `emit_totals` sends each total to `order_totals`
+  and clears the store, also when no new orders arrive
+
 ## Combining Operations
 
 Operations can be combined in various ways to create complex processing pipelines.
@@ -1138,6 +1277,7 @@ KSML operations are YAML-based wrappers around Kafka Streams topology operations
 |---|---|---|
 | branch | `KStream.split()` | Split into multiple branches |
 | peek | `KStream.processValues()` | Observe records without changes |
+| punctuate | `KStream.process()` with `ProcessorContext.schedule()` | Run a function on a schedule |
 
 ### Key Implementation Details
 

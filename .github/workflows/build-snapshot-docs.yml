@@ -8,7 +8,7 @@ permissions:
   contents: write
 concurrency:
   group: pages-deployment
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   deploy:
     if: github.actor != 'dependabot[bot]'
@@ -19,13 +19,11 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
-          python-version: 3.9
+          python-version-file: .python-version
       - name: Install Dependencies
+        # Hashes in requirements.txt pin every file, and wheels only means no setup script runs
         run: |
-          pip install mkdocs-material
-          pip install mike
-          pip install mkdocs-include-markdown-plugin
-          pip install mkdocs-autorefs
+          pip install --require-hashes --only-binary :all: -r requirements.txt
       - name: Setup Docs Deploy
         run: |
           git config --global user.name "deploy SNAPSHOT docs"

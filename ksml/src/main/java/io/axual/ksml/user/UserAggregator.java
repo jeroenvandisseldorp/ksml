@@ -29,17 +29,19 @@ import io.axual.ksml.metric.MetricTags;
 import io.axual.ksml.python.Invoker;
 import io.stoatflow.core.topology.Aggregator;
 
+import static io.axual.ksml.data.object.DataObject.nullIfNone;
+
 public class UserAggregator extends Invoker implements Aggregator<Object, Object, Object> {
     private static final NativeDataObjectMapper NATIVE_MAPPER = new DataObjectFlattener();
 
     public UserAggregator(UserFunction function, MetricTags tags) {
         super(function, tags, KSMLDSL.Functions.TYPE_AGGREGATOR);
         verifyParameterCount(3);
-        verifyResultType(function.parameters[2].type());
+        verifyResultType(function.definition.parameters()[2].type());
     }
 
     @Override
     public DataObject apply(Object key, Object value, Object aggregatedValue) {
-        return timeExecutionOf(() -> function.call(NATIVE_MAPPER.toDataObject(key), NATIVE_MAPPER.toDataObject(value), NATIVE_MAPPER.toDataObject(aggregatedValue)));
+        return timeExecutionOf(() -> nullIfNone(function.call(NATIVE_MAPPER.toDataObject(key), NATIVE_MAPPER.toDataObject(value), NATIVE_MAPPER.toDataObject(aggregatedValue))));
     }
 }

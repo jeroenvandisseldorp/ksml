@@ -20,13 +20,17 @@ package io.axual.ksml.runner;
  * =========================LICENSE_END==================================
  */
 
+import io.axual.ksml.python.PythonContext;
 import io.axual.ksml.runner.exception.ConfigException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.core.JacksonException;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
@@ -73,6 +77,35 @@ class KSMLRunnerTest {
     }
 
     @Test
+    @DisplayName("The ksml Python module is written to file with a version header when --python-module is supplied")
+    void pythonModuleIsWritten(@TempDir Path tempDir) throws Exception {
+        final var out = tempDir.resolve("ksml.py");
+
+        // main() writes the Python module and returns when --python-module is set
+        KSMLRunner.main(new String[]{"--python-module", out.toString()});
+
+        assertThat(out).as("ksml Python module should have been written").exists();
+        final var lines = Files.readAllLines(out);
+        assertThat(lines.getFirst()).startsWith("# The ksml module of KSML " + KsmlInfo.APP_VERSION + ",");
+        // The rest of the file is the module that KSML loads at runtime
+        assertThat(Files.readString(out)).endsWith(PythonContext.ksmlModuleCode());
+    }
+
+    @Test
+    @DisplayName("Only the ksml Python module goes to the standard out when --python-module has no file")
+    void pythonModuleIsPrinted() {
+        final var originalOut = System.out;
+        final var captured = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            KSMLRunner.main(new String[]{"--python-module"});
+        } finally {
+            System.setOut(originalOut);
+        }
+        assertThat(captured.toString(StandardCharsets.UTF_8)).isEqualTo(KSMLRunner.pythonModuleWithVersionHeader());
+    }
+
+    @Test
     @DisplayName("readConfiguration parses a valid runner configuration file")
     void readConfigurationParsesValidFile() throws Exception {
         final var configFile = new File(getClass().getClassLoader().getResource("ksml-runner-config.yaml").toURI());
@@ -93,6 +126,25 @@ class KSMLRunnerTest {
                 .isInstanceOf(ConfigException.class)
                 .hasMessageContaining("bad-runner.yaml")
                 .hasCauseInstanceOf(JacksonException.class);
+    }
+
+    @Test
+    @DisplayName("run returns exit code 1 when the configuration file does not exist")
+    void runReturnsOneForMissingConfigFile(@TempDir Path tempDir) {
+        final var cmd = KSMLRunner.Arguments.populate(new String[]{tempDir.resolve("missing.yaml").toString()});
+
+        assertThat(KSMLRunner.run(cmd)).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("run returns exit code 1 instead of throwing when a fatal error occurs")
+    void runReturnsOneOnFatalError(@TempDir Path tempDir) throws Exception {
+        final var badFile = tempDir.resolve("bad-runner.yaml");
+        Files.writeString(badFile, "kafka: [unterminated");
+        final var cmd = KSMLRunner.Arguments.populate(new String[]{badFile.toString()});
+
+        // main() passes this exit code to System.exit, so a failed runner stops the process
+        assertThat(KSMLRunner.run(cmd)).isEqualTo(1);
     }
 
     @Test

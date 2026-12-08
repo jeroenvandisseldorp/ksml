@@ -1,0 +1,27 @@
+# Test definition for unknown-field validation, see UnknownFieldsTest
+# A misspelled field in a branch inside a branch
+streams:
+  input_stream:
+    topic: input
+    keyType: string
+    valueType: string
+  expensive_electronics:
+    topic: expensive_electronics
+    keyType: string
+    valueType: string
+  affordable_electronics:
+    topic: affordable_electronics
+    keyType: string
+    valueType: string
+
+pipelines:
+  nested_example:
+    from: input_stream
+    branch:
+      - if:
+          expression: value == "electronics"
+        branch:
+          - if:
+              expression: key == "expensive"
+            too: expensive_electronics
+          - to: affordable_electronics

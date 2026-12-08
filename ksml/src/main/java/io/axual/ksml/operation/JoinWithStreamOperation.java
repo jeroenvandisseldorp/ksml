@@ -31,7 +31,7 @@ import io.stoatflow.core.topology.KStream;
 
 import java.time.Duration;
 
-public class JoinWithStreamOperation extends DualStoreOperation {
+public class JoinWithStreamOperation extends DualStoreOperation implements JoinOperation<StreamDefinition> {
     private static final String VALUEJOINER_NAME = "ValueJoiner";
     private final TopologyResource<StreamDefinition> joinStream;
     private final FunctionDefinition valueJoiner;
@@ -42,6 +42,11 @@ public class JoinWithStreamOperation extends DualStoreOperation {
         this.joinStream = joinStream;
         this.valueJoiner = valueJoiner;
         this.joinWindows = joinWindowsOf(timeDifference, gracePeriod);
+    }
+
+    @Override
+    public TopologyResource<StreamDefinition> joinInput() {
+        return joinStream;
     }
 
     @Override
@@ -65,7 +70,7 @@ public class JoinWithStreamOperation extends DualStoreOperation {
         final var joiner = userFunctionOf(context, VALUEJOINER_NAME, valueJoiner, vr, superOf(k), superOf(v), superOf(vo));
         final var thisStore = validateWindowStore(thisStore(), k, vr);
         final var otherStore = validateWindowStore(otherStore(), k, vr);
-        final var streamJoined = streamJoinedOf(thisStore, otherStore, k, v, vo, joinWindows);
+        final var streamJoined = streamJoinedOf(context, thisStore, otherStore, input, otherStream, joinWindows, false);
         final var userJoiner = valueJoinerWithKey(joiner, tags);
         final KStream<Object, Object> output = streamJoined != null
                 ? input.stream.join(otherStream.stream, userJoiner, joinWindows, streamJoined)

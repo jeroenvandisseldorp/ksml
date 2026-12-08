@@ -229,7 +229,7 @@ When calling this function from Python:
 configurable_logger(key, value, prefix="DEBUG")
 ```
 
-Custom parameters come right after the built-in ones. Only the optional built-in parameter `mappedKey` (in a `valueJoiner`) comes last, after the custom parameters.
+Custom parameters come right after the built-in ones. Only the optional built-in parameters `mappedKey` (in a `valueJoiner`) and `key` (in a `foreignKeyExtractor`) come last, after the custom parameters.
 
 ### Parameter Definition Structure
 
@@ -244,9 +244,51 @@ parameters:
 **Important:** The `parameters` property **adds to** the built-in parameters - it doesn't replace them. Built-in
 parameters like `key` and `value` are still available in your function code.
 
+## Tombstones and `None`
+
+A tombstone is a record with a key but no value. It means "delete this key". In Python, the value of a tombstone is
+`None`. KSML handles tombstones like Kafka Streams does.
+
+An empty value (zero bytes) is not a tombstone. With `valueType: json` (without a schema) or a union type, it reaches
+your functions as `None`, but it is a value: `count`, `reduce` and `aggregate` do not skip it, also after a `groupBy`.
+On a table it is a row with the value `None`, so a `join` with the table calls the `valueJoiner` with `None`. With
+`valueType: string` it is an empty string. Other types, like `long`, `avro` or `json` with a schema, can not read an
+empty value and give an error. A `convertValue` of an empty value to such a type gives a tombstone.
+
+An empty key works the same way. With `keyType: json` (without a schema) or a union type, it reaches your functions as
+`None`, but it is not a `null` key: `groupByKey`, `count`, `reduce` and `aggregate` do not skip it, and it is written
+as an empty key. A function that returns it, like a `groupBy` mapper, gives a `null` key.
+
+### Functions that are not called for a tombstone
+
+| Function              | Operation                                               | What happens with a tombstone                                                                                                    |
+|-----------------------|---------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------|
+| `reducer`             | `reduce` after `groupBy` or `groupByKey`                | The record is skipped                                                                                                            |
+| `aggregator`          | `aggregate` after `groupBy` or `groupByKey`             | The record is skipped                                                                                                            |
+| `valueJoiner`         | a join of a stream with a stream, table or global table | The stream record is skipped                                                                                                     |
+| `valueJoiner`         | `join` of two tables                                    | The joined row is deleted. For `leftJoin` and `outerJoin`, see [Tombstones in joins](operation-reference.md#tombstones-in-joins) |
+
+`count` also skips tombstones. On a table, `filter` and `filterNot` do not call the `predicate` for a tombstone: the
+delete is passed on. A `foreignKeyExtractor` is called for a tombstone on the input table, but with the old value of
+the deleted row, so that the joined row can be deleted. Other functions, like a `predicate` or a `valueTransformer` on a stream, still get `None` for a
+tombstone.
+
+### Returning `None`
+
+A function that returns `None` gives Kafka Streams a real `null`:
+
+* As a **value**, for example from a `valueTransformer` or `valueJoiner`, it is a tombstone. A later `count`, `reduce`
+  or `aggregate` skips it, and a topic gets a tombstone. A `None` in the list of a `flatMap` or `flatMapValues` is a
+  tombstone too.
+* From a `reducer` or `aggregator`, it deletes the key from the store, and the next step gets a tombstone.
+* As a **key**, for example from a `keyTransformer`, it is a `null` key.
+* From the `mapper` (a `keyValueMapper`) of a join with a global table, there is nothing to look up. A `join` skips the
+  record, and a `leftJoin` calls the `valueJoiner` with `None` for `value2`.
+* From a `foreignKeyExtractor`, a `join` leaves the row out, and a `leftJoin` joins it with `None`.
+
 ## Function Types Overview
 
-Below is a table with all 21 function types in KSML.
+Below is a table with all 22 function types in KSML.
 
 | Function Type                                                           | Purpose                                          | Used In                                     |
 |-------------------------------------------------------------------------|--------------------------------------------------|---------------------------------------------|
@@ -266,12 +308,13 @@ Below is a table with all 21 function types in KSML.
 | [reducer](#reducer)                                                     | Combine two values into one                      | reduce                                      |
 |                                                                         |                                                  |                                             |
 | **Special Purpose Functions**                                           |                                                  |                                             |
-| [foreignKeyExtractor](#foreignkeyextractor)                             | Get the key of the other table from a table value | join, leftJoin                              |
+| [foreignKeyExtractor](#foreignkeyextractor)                             | Get the key of the other table from a table record | join, leftJoin                              |
 | [generator](#generator)                                                 | Function used in producers to generate a message | producer                                    |
 | [generic](#generic)                                                     | Generic custom function                          |                                             |
 | [keyValueMapper](#keyvaluemapper)                                       | Convert key and value into a single output value | groupBy, join, leftJoin                     |
 | [keyValuePrinter](#keyvalueprinter)                                     | Output key and value                             | print                                       |
 | [metadataTransformer](#metadatatransformer)                             | Convert Kafka headers and timestamps             | transformMetadata                           |
+| [punctuator](#punctuator)                                               | Run on a schedule and emit records               | punctuate                                   |
 | [valueJoiner](#valuejoiner)                                             | Combine data from multiple streams               | join, leftJoin, outerJoin                   |
 |                                                                         |                                                  |                                             |
 | **Stream Related Functions**                                            |                                                  |                                             |
@@ -642,15 +685,23 @@ Combined value
 
 ### foreignKeyExtractor
 
-Gets a value of the input table and returns the key of the other table to join with. Used in a `join` or `leftJoin`
-between two tables, when the join key is in the value instead of the record key. Both sides must be tables: with a
-stream as input, KSML stops with an error. Add `toTable` before the join to turn a stream into a table.
+Gets a record of the input table and returns the key of the other table to join with. Used in a `join` or `leftJoin`
+between two tables, when the join key is not the record key: it is in the value, or is only a part of the key. Both
+sides must be tables: with a stream as input, KSML stops with an error. Add `toTable` before the join to turn a stream
+into a table.
 
 #### Parameters
 
-| Parameter | Type | Description                               |
-|-----------|------|-------------------------------------------|
-| value     | Any  | The value of the record to get a key from |
+| Parameter | Type | Description                                                                                      |
+|-----------|------|--------------------------------------------------------------------------------------------------|
+| value     | Any  | The value of the record to get a key from                                                        |
+| key       | Any  | Optional. The key of the record. Use it when the join key is in the record key instead of the value |
+
+`key` is optional, so a function that only uses `value` still works. Do not use a global variable called `key` in it.
+
+Kafka Streams calls the function with the new value of an insert or update, and with the old value of an update or
+delete. It never gets a tombstone, but an empty value on a `json` or union table reaches it as `None` (see
+[Tombstones and `None`](#tombstones-and-none)). Check for `None` when the input table can have empty values.
 
 #### Return Value
 
@@ -711,6 +762,43 @@ This pattern is commonly used for:
 - Transaction enrichment with account information
 - Event enrichment with user profiles
 - Any scenario where records contain foreign key references
+
+#### Example: Foreign Key in the Record Key
+
+Here the order key is `"<customer_id>/<order_id>"`, and the order value has no `customer_id`. The
+`foreignKeyExtractor` uses `key` to get the customer:
+
+```yaml
+--8<-- "docs-examples/reference/functions/foreignkeyextractor-key-processor.yaml:13:17"
+```
+
+??? info "Producer - `foreignKeyExtractor` with key example (click to expand)"
+
+    ```yaml
+    {% include "../../ksml/src/test/resources/docs-examples/reference/functions/foreignkeyextractor-key-producer.yaml" %}
+    ```
+
+??? info "Processor - `foreignKeyExtractor` with key example (click to expand)"
+
+    ```yaml
+    {% include "../../ksml/src/test/resources/docs-examples/reference/functions/foreignkeyextractor-key-processor.yaml" %}
+    ```
+
+The result keeps the order key, for example `c001/ord_001`, and the log shows lines like
+`"Order c001/ord_001 for customer Alice"`. In the `valueJoiner` of a join between two tables, `key` is `None`, so the
+example takes everything it needs from `value1` and `value2`.
+
+#### Partitioners
+
+A `join` or `leftJoin` with a `foreignKeyExtractor` can have a `partitioner` and an `otherPartitioner`. Kafka Streams
+sends the lookup to the partition of the other table, and the result back to the partition of the input table:
+
+- `otherPartitioner` gets keys of the other table, and must match how that table's topic is partitioned
+- `partitioner` gets keys of the input table, and must match how that table's topic is partitioned
+
+Leave them out when both topics use the default partitioning. In a `leftJoin`, Kafka Streams can call the
+`otherPartitioner` with `key` set to `None`, for example when a record of the input table is deleted. Any partition is
+fine for those calls, but the function must not fail on them.
 
 ### generator
 
@@ -890,6 +978,73 @@ When running this example, you'll see enriched events with additional headers:
 - `ENRICHED EVENT | evt_0002 | DELETE /api/health | Status: 400 | Headers processed`
 - Log messages showing: "Enriched event evt_0001 with 3 additional headers"
 
+### punctuator
+
+Runs on a schedule, set by a [`punctuate`](operation-reference.md#punctuate) operation, and emits records with
+`context.forward`. Use it to emit or clean up state at regular times, also when no records arrive.
+
+#### Parameters
+
+| Parameter | Type | Description                                           |
+|-----------|------|-------------------------------------------------------|
+| timestamp | long | The punctuation time, in milliseconds since the epoch |
+
+The punctuation context is available in the code as the variable `context`, like the state stores are available by
+their names. It is used to forward records (see the methods below). Do not use `context` as the name of a global
+variable or a store in a punctuator: KSML sets it on every call.
+
+#### Return Value
+
+None. A punctuator emits records with `context.forward`. A returned value is ignored, and KSML logs a warning the
+first time it happens. A punctuator can not declare a `resultType`.
+
+#### Context methods
+
+The `context` offers these methods, which follow Kafka Streams' `ProcessorContext`. Other `ProcessorContext`
+methods, such as `schedule`, `getStateStore` and `appConfigs`, are not available.
+
+| Method                                                       | Description                                                                                                                                                                                  |
+|--------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `forward(key, value, timestamp=None, headers=None, to=None)` | Sends a record to the next operation, or to the operation named by `to`. Records are sent in call order. A `None` value is sent as a tombstone. See below for `timestamp`, `headers` and `to` |
+| `commit()`                                                   | Asks Kafka Streams to commit the task at its next opportunity. Kafka Streams already commits every `commit.interval.ms`, so only use this when you need a commit sooner                      |
+| `currentSystemTimeMs()`                                      | The current system time of the task, in milliseconds                                                                                                                                         |
+| `currentStreamTimeMs()`                                      | The current stream time of the task, in milliseconds                                                                                                                                         |
+| `applicationId()`                                            | The application id                                                                                                                                                                           |
+| `taskId()`                                                   | The id of the stream task, for example `"0_2"`                                                                                                                                               |
+
+The arguments of `forward`:
+
+- `key` and `value` must fit the key and value types of the operation that receives the record: the stream at the
+  `punctuate` operation, or the input of the operation named by `to`. They are converted like the result of other
+  functions. A key or value that does not fit raises a `TypeError`, and the record is not sent.
+- `timestamp` is the record timestamp in milliseconds. Without it, the record gets the punctuation `timestamp`.
+- `headers` is a list of dicts with a `key` and a `value`, the same format as in a
+  [metadataTransformer](#metadatatransformer). Without it, the record has no headers.
+- `to` is the `name` of an operation further down the same pipeline. The record skips the operations in between.
+  It can not skip a repartition: an operation after a `repartition`, `groupBy`, `groupByKey`, `toTable`, or a
+  join with a stream or table, can not be a target. See [`punctuate`](operation-reference.md#punctuate) for which
+  operations can be a target.
+
+The `context` can only be used during the call that received it. Keeping it, for example in a global variable, and
+calling it later raises a `RuntimeError`.
+
+#### State stores and timestamps
+
+A punctuator can use the stores listed in its own `stores`, with the same methods as other functions. A write to a timestamped store without a timestamp uses the punctuation
+`timestamp`. To clear entries, collect their keys while iterating and delete them after the loop, as in the example
+below.
+
+#### Example
+
+```yaml
+--8<-- "docs-examples/reference/operations/punctuate-processor.yaml:27:37"
+```
+
+The full example, with the pipeline that uses this punctuator, is in the [`punctuate`](operation-reference.md#punctuate)
+operation reference.
+
+A punctuator runs on the stream thread, so no records are processed while it runs. Keep it short.
+
 ### streamPartitioner
 
 Determines which partition a record should be sent to when writing to a Kafka topic. This allows custom partitioning logic based on record content, ensuring related records go to the same partition for ordered processing.
@@ -899,7 +1054,7 @@ Determines which partition a record should be sent to when writing to a Kafka to
 | Parameter     | Type    | Description                                                            |
 |---------------|---------|------------------------------------------------------------------------|
 | topic         | String  | The name of the topic the record is being sent to                     |
-| key           | Any     | The key of the record being partitioned                               |
+| key           | Any     | The key of the record being partitioned. Can be `None` as `otherPartitioner` of a foreign-key `leftJoin` |
 | value         | Any     | The value of the record being partitioned. `None` in a foreign-key join |
 | headers       | List    | The record headers, as a list of `{"key": ..., "value": ...}` like in `metadataTransformer` |
 | numPartitions | Integer | The total number of partitions available in the target topic          |
@@ -1196,8 +1351,9 @@ relationship helps you leverage Kafka Streams documentation and concepts:
 #### Special Purpose Functions
 | KSML Function Type  | Kafka Streams Interface                        | Purpose                            |
 |---------------------|------------------------------------------------|------------------------------------|
-| foreignKeyExtractor | `Function<V,FK>`                               | Extract foreign key for joins      |
+| foreignKeyExtractor | `BiFunction<K,V,FK>`                           | Extract foreign key for joins      |
 | keyValueMapper      | `KeyValueMapper<K,V,VR>`                       | Convert key-value to single output |
+| punctuator          | `Punctuator`                                   | Run on a schedule and emit records |
 | valueJoiner         | `ValueJoiner`, `ValueJoinerWithKey` or `ValueJoinerWithStreamAndMappedKey`, by join type | Join values from two streams       |
 
 #### Stream Related Functions
@@ -1224,5 +1380,6 @@ When your Python functions execute, they have access to:
     - `store.put(key, value)` - Store a value
     - `store.delete(key)` - Remove a value
     - Must be declared in the function's `stores` parameter
+    - See [Python Store Methods](state-store-reference.md#python-store-methods) for all methods
 
 This execution context provides the tools needed for debugging, monitoring, and implementing stateful processing.

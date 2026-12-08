@@ -60,8 +60,9 @@ public class SuppressOperationParser extends OperationParser<SuppressOperation> 
                 (name, duration, maxBytes, maxRecords, strategy, tags) -> {
                     final var bufferConfig = bufferConfig(maxBytes, maxRecords, strategy);
                     return SuppressOperation.create(
-                            operationConfig(name, tags),
-                            Suppressed.untilTimeLimit(duration, bufferConfig));
+                            statefulOperationConfig(name, tags),
+                            // Kafka Streams reads no buffer config as unbounded; StoatFlow needs it spelled out
+                            Suppressed.untilTimeLimit(duration, bufferConfig != null ? bufferConfig : Suppressed.BufferConfig.unbounded()));
                 });
         untilWindowClosesParser = FieldParsers.structsParser(
                 SuppressOperation.class,
@@ -74,7 +75,7 @@ public class SuppressOperationParser extends OperationParser<SuppressOperation> 
                 (name, maxBytes, maxRecords, strategy, tags) -> {
                     final var bufferConfig = strictBufferConfig(bufferConfig(maxBytes, maxRecords, strategy));
                     return SuppressOperation.createWindowed(
-                            operationConfig(name, tags),
+                            statefulOperationConfig(name, tags),
                             Suppressed.untilWindowCloses(bufferConfig));
                 });
     }

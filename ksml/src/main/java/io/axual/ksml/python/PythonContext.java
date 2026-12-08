@@ -37,6 +37,8 @@ import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.io.FileSystem;
 import org.graalvm.polyglot.io.IOAccess;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
 
@@ -46,6 +48,10 @@ public class PythonContext implements AutoCloseable {
     private static final LoggerBridge LOGGER_BRIDGE = new LoggerBridge();
     private static final MetricsBridge METRICS_BRIDGE = new MetricsBridge(Metrics.registry());
     static final String PYTHON = "python";
+    static final String PY_EXTENSION = ".py";
+    /** The name of the Python module that ships with KSML. */
+    public static final String KSML_MODULE_NAME = "ksml";
+    private static final String KSML_MODULE_RESOURCE = "ksml.py";
 
     // With HostAccess.EXPLICIT, only classes with @HostAccess.Export annotations are accessible
     // Java collections (ArrayList, HashMap, TreeMap) are no longer needed since PythonTypeConverter
@@ -57,22 +63,23 @@ public class PythonContext implements AutoCloseable {
             "io.axual.ksml.proxy.metric.CounterBridge",
             "io.axual.ksml.proxy.metric.MeterBridge",
             "io.axual.ksml.proxy.metric.TimerBridge",
+            "io.axual.ksml.proxy.context.ProcessorContextProxy",
             "io.axual.ksml.proxy.store.KeyValueStoreProxy",
             "io.axual.ksml.proxy.store.SessionStoreProxy",
             "io.axual.ksml.proxy.store.WindowStoreProxy",
             "io.axual.ksml.proxy.store.TimestampedKeyValueStoreProxy",
             "io.axual.ksml.proxy.store.TimestampedWindowStoreProxy",
-            "io.axual.ksml.proxy.store.VersionedKeyValueStoreProxy",
-            "io.axual.ksml.proxy.store.KeyValueIteratorProxy",
-            "io.axual.ksml.proxy.store.WindowStoreIteratorProxy");
+            "io.axual.ksml.proxy.store.VersionedKeyValueStoreProxy");
     /** For value conversion and the test runner only - bypasses registerFunction(). */
     @Getter
     private final Context context;
     @Getter
     private final DataObjectConverter converter;
+    private final boolean allowNativeAccess;
 
     public PythonContext(PythonContextConfig config) {
         this.converter = new DataObjectConverter();
+        this.allowNativeAccess = config.allowNativeAccess();
 
         log.debug("Setting up new Python context: {}", config);
         try {
@@ -112,11 +119,15 @@ public class PythonContext implements AutoCloseable {
                     .allowIO(ioAccess)
                     .build();
 
+            if (!allowNativeAccess) {
+                blockCExtensions();
+            }
+
             if (!StringUtils.isEmpty(canonicalModulePath)) {
                 addModulePathToSysPath(Path.of(canonicalModulePath));
             }
 
-            registerGlobalCode();
+            registerKsmlModule();
         } catch (Exception e) {
             log.error("Error setting up a new Python context", e);
             throw new ExecutionException("Could not setup a new Python context", e);
@@ -131,40 +142,99 @@ public class PythonContext implements AutoCloseable {
      * @return a GraalVM {@link Value} object that can be used to call the registered function.
      */
     public Value registerFunction(String pyCode, String callerName) {
-        Source script = Source.create(PYTHON, pyCode);
         try {
-            context.eval(script);
+            return loadFunction(pyCode, callerName);
         } catch (Exception e) {
+            final var hint = nativeModuleHint(e);
+            if (hint != null) {
+                log.error(hint);
+            }
             log.error("Error loading Python code", e);
         }
         return context.getPolyglotBindings().getMember(callerName);
     }
 
     /**
-     * Register global code that is used to initialize the loggerBridge and metricsBridge variables.
+     * Runs the Python code and returns the function it exports. Unlike {@link #registerFunction}, an
+     * error in the code is thrown and not logged, so the caller can say where it is.
+     *
+     * @param pyCode     the Python code
+     * @param callerName the name of the exported function, also the source name ({@code <callerName>.py})
+     *                   in Python error locations
+     * @return the exported function, or null if the code does not export it
      */
-    public void registerGlobalCode() {
-        // The following code registers a global variables "loggerBridge" and "metricsBridge" inside the Python
-        // context and initializes it with our static LOGGER_BRIDGE member variable. This bridge is later used
-        // by other Python code to initialize a "log" variable with the proper Python namespace and function name.
-        final var pyCode = """
-                loggerBridge = None
-                metrics = None
-                import polyglot
-                
-                @polyglot.export_value
-                def register_ksml_bridges(lb, mb):
-                  global loggerBridge
-                  loggerBridge = lb
-                  global metrics
-                  metrics = mb
-                """;
-        final var register = registerFunction(pyCode, "register_ksml_bridges");
-        if (register == null) {
-            throw new ExecutionException("Could not register global code for loggerBridge:\n" + pyCode);
+    public Value loadFunction(String pyCode, String callerName) {
+        context.eval(Source.newBuilder(PYTHON, pyCode, callerName + PY_EXTENSION).buildLiteral());
+        return context.getPolyglotBindings().getMember(callerName);
+    }
+
+    /**
+     * Makes every C extension import fail with an ImportError when native access is off. GraalPy 25.5
+     * takes its one C extension place for the whole process before it checks native access, so without
+     * this a denied import in one context makes the same import in every later context fail with a
+     * SystemError, which code like {@code import getpass} or {@code except ImportError} does not expect.
+     */
+    private void blockCExtensions() {
+        context.eval(PYTHON, """
+                import importlib.machinery as _m
+                def _ksml_no_c_ext(self, spec):
+                    raise ImportError("Cannot run any C extensions because native access is not allowed.", name=spec.name)
+                _m.ExtensionFileLoader.create_module = _ksml_no_c_ext
+                del _m, _ksml_no_c_ext
+                """);
+    }
+
+    /**
+     * Explains GraalPy's error when a C extension module cannot load because another Python context
+     * already loaded one. GraalPy's own text names an option that KSML users cannot set.
+     *
+     * @param e the error from Python.
+     * @return a hint for the log, or null when the error is about something else.
+     */
+    public String nativeModuleHint(Throwable e) {
+        final var message = String.valueOf(e.getMessage());
+        if (!allowNativeAccess
+                || (!message.contains("IsolateNativeModules") && !message.contains("C API initialization has previously failed"))) {
+            return null;
         }
-        // Pass the global LOGGER_BRIDGE and METRICS_BRIDGE variables into global variables of the Python context
-        register.execute(LOGGER_BRIDGE, METRICS_BRIDGE);
+        return "Only one Python context per KSML process can load C extension modules such as ctypes, sqlite3 or termios. See allowNativeAccess in the KSML configuration reference.";
+    }
+
+    /**
+     * Returns the source code of the ksml module that ships with KSML.
+     */
+    public static String ksmlModuleCode() {
+        try (var stream = PythonContext.class.getResourceAsStream(KSML_MODULE_RESOURCE)) {
+            if (stream == null) throw new ExecutionException("Could not find the Python module " + KSML_MODULE_RESOURCE);
+            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new ExecutionException("Could not read the Python module " + KSML_MODULE_RESOURCE, e);
+        }
+    }
+
+    /**
+     * Load the ksml module that ships with KSML, so Python code can import it and KSML can wrap its proxies in the
+     * classes it defines. The module also makes log and metrics available to all Python code. It is registered before any user code runs, so a ksml.py in the module path does not hide it.
+     */
+    private void registerKsmlModule() {
+        final var moduleCode = ksmlModuleCode();
+        final var pyCode = """
+                import polyglot
+
+                @polyglot.export_value
+                def register_ksml_module(source, logger_bridge, metrics_bridge):
+                  import sys, types
+                  module = types.ModuleType("%1$s")
+                  exec(compile(source, "%1$s.py", "exec"), module.__dict__)
+                  sys.modules["%1$s"] = module
+                  module._ksml_init(logger_bridge, metrics_bridge)
+                """.formatted(KSML_MODULE_NAME);
+        final var register = registerFunction(pyCode, "register_ksml_module");
+        if (register == null) {
+            throw new ExecutionException("Could not register the Python module " + KSML_MODULE_NAME);
+        }
+        // Passes the bridges for the log and metrics variables, which the module makes available everywhere
+        register.execute(moduleCode, LOGGER_BRIDGE, METRICS_BRIDGE);
     }
 
     /**
@@ -178,65 +248,52 @@ public class PythonContext implements AutoCloseable {
     private IOAccess createIOAccess(boolean allowHostFileAccess, boolean allowHostSocketAccess, String modulePath) {
         log.debug("createIOAccess({}, {}, {})", allowHostFileAccess, allowHostSocketAccess, modulePath);
 
-        if (allowHostFileAccess || StringUtils.isEmpty(modulePath)) {
-            // if host file access is allowed or no module path configured, then we don't need to set up an extra restricted file system for module access
+        if (allowHostFileAccess) {
             return IOAccess.newBuilder()
-                    .allowHostFileAccess(allowHostFileAccess)
-                    .allowHostSocketAccess(allowHostSocketAccess)
-                    .build();
-        } else {
-            // host file access is false, but modulePath is not empty: set up restricted file system for module access
-            FileSystem modulesReadOnly = createReadOnlyFileSystem(modulePath);
-            return IOAccess.newBuilder()
-                    .fileSystem(modulesReadOnly)
+                    .allowHostFileAccess(true)
                     .allowHostSocketAccess(allowHostSocketAccess)
                     .build();
         }
+        // Deny all files, or allow read-only modulePath. allowInternalResources adds read-only access
+        // to GraalVM's resource cache (all languages), which GraalPy needs for its own files.
+        FileSystem restricted = StringUtils.isEmpty(modulePath)
+                ? new DenyAllFileSystem()
+                : createReadOnlyFileSystem(modulePath);
+        return IOAccess.newBuilder()
+                .fileSystem(FileSystem.allowInternalResources(restricted))
+                .allowHostSocketAccess(allowHostSocketAccess)
+                .build();
     }
 
     /**
-     * Create an FileSystem object that allows read-only access to Python's home, and the given path and everything below it.
+     * Create a FileSystem with read-only access to the given path and everything below it.
+     * Python's own files are allowed by {@link FileSystem#allowInternalResources} before this one is asked.
      * <p>
-     * The selector predicate normalizes both the candidate path and the two allowed prefixes
-     * (the configured {@code modulePath} and Python's {@code sys.prefix}) before doing the
-     * element-wise {@link Path#startsWith(Path)} check, to prevent any literal {@code ../..}
-     * chain in the candidate path from escaping.
-     * <p>
-     * Normalization is purely lexical ({@link Path#normalize()}), not symlink-resolving
-     * ({@code toRealPath}). That is safe under the threat model "untrusted Python in the
-     * KSML definition" because the wrapping {@link FileSystem#newReadOnlyFileSystem} denies
-     * the guest any write capability - in particular it cannot create symlinks inside the
-     * allowed region to point outwards. Any symlinks that do exist in {@code modulePath} or
-     * {@code sys.prefix} were placed there by the operator/image author and are considered
-     * intentional. If write access to the allowed region is ever granted to the guest, this
-     * predicate needs to be upgraded to symlink-resolving canonicalization.
-     * <p>
-     * The {@code modulePath} string passed in is expected to already be canonical
-     * (resolved via {@link Path#toRealPath()} in the constructor).
+     * The selector normalizes paths (lexically), so {@code ../..} cannot escape. Symlinks are not resolved:
+     * that is safe only because the guest cannot write. Change it if write access is ever added.
      *
      * @param modulePath the canonical path where customer Python modules are located.
-     * @return an FileSystem for Python module access that allows read-only access to the given path and everything below it.
+     * @return a FileSystem with read-only access to the given path and everything below it.
      */
     private FileSystem createReadOnlyFileSystem(String modulePath) {
         log.debug("createReadOnlyFileSystem({})", modulePath);
         FileSystem modulesFileSystem = FileSystem.newDefaultFileSystem();
-        FileSystem denyAllAccess = FileSystem.newDenyIOFileSystem();
-        // Pre-normalize the allowed prefixes once - the per-call selector then only has to
-        // normalize the candidate path and run two startsWith checks.
+        FileSystem denyAllAccess = new DenyAllFileSystem();
+        // Pre-normalize the allowed prefix once - the per-call selector then only has to
+        // normalize the candidate path and run one startsWith check.
         final Path modulePathNormalized = Path.of(modulePath).toAbsolutePath().normalize();
-        final Path sysPrefixNormalized = Path.of(getPythonSysPrefix()).toAbsolutePath().normalize();
         FileSystem restricted = FileSystem.newCompositeFileSystem(
                 // the default/fallback file system is: deny access
                 denyAllAccess,
                 // add a selector that returns the modulesFileSystem only if the normalized path
-                // is within modulePath or sys.prefix
+                // is within modulePath
                 FileSystem.Selector.of(modulesFileSystem, path -> {
                     if (path == null || !path.isAbsolute()) {
                         return false;
                     }
                     Path normalized = path.toAbsolutePath().normalize();
-                    if (!normalized.startsWith(modulePathNormalized) && !normalized.startsWith(sysPrefixNormalized)) {
-                        log.warn("Refusing path {} which is outside of modulePath {} or sys.prefix {}", normalized, modulePathNormalized, sysPrefixNormalized);
+                    if (!normalized.startsWith(modulePathNormalized)) {
+                        log.warn("Refusing path {} which is outside of modulePath {}", normalized, modulePathNormalized);
                         return false;
                     }
                     return true;
@@ -244,20 +301,6 @@ public class PythonContext implements AutoCloseable {
         );
 
         return FileSystem.newReadOnlyFileSystem(restricted);
-    }
-
-    /**
-     * Get sys.prefix from GraalVM Python.
-     *
-     * @return the value of sys.prefix.
-     */
-    private String getPythonSysPrefix() {
-        log.debug("getPythonSysPrefix()");
-        var tempContext = Context.newBuilder(PYTHON).build();
-        var result = tempContext.eval(PYTHON, "import sys; sys.prefix").asString();
-        log.debug("getPythonSysPrefix() ---> {}", result);
-        tempContext.close();
-        return result;
     }
 
     /**
@@ -299,6 +342,7 @@ public class PythonContext implements AutoCloseable {
 
     @Override
     public void close() {
+        PythonNativeMapper.forget(context);
         context.close();
     }
 }

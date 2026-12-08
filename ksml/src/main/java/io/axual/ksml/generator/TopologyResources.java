@@ -28,10 +28,14 @@ import io.axual.ksml.dsl.KSMLDSL;
 import io.axual.ksml.exception.TopologyException;
 import io.axual.ksml.metric.MetricTag;
 import io.axual.ksml.metric.MetricTags;
+import io.axual.ksml.metric.ProcessorNodeLabels;
+import lombok.Getter;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -43,6 +47,15 @@ public class TopologyResources extends TopologyBaseResources {
     private final Map<String, TopicDefinition> topics = new HashMap<>();
     // All registered operation names
     private final Set<String> operationNames = new HashSet<>();
+    // The namespace, pipeline and branches of each operation, for the labels of the metrics of its processor nodes
+    private final Map<String, ProcessorNodeLabels.Labels> operationLabels = new HashMap<>();
+    // Number of operations with a store per pipeline, branches and type, for their names
+    private final Map<List<String>, Integer> storeOperationCounts = new HashMap<>();
+    // Names of operations with a store, generated or from name:, which may not get a suffix to make them unique
+    private final Set<String> storeOperationNames = new HashSet<>();
+    // The operations with a store or an internal topic, for the names logged at startup and the name length check
+    @Getter
+    private final StoreOperationIndex storeOperationIndex = new StoreOperationIndex();
     // Saved result names ("as" or the name of a pipeline without a sink), mapped to where they are saved
     private final Map<String, String> savedNames = new HashMap<>();
 
@@ -68,14 +81,45 @@ public class TopologyResources extends TopologyBaseResources {
     // The section that defines the name, or null if it is not defined
     public String sectionOf(String name) {
         final var topic = topic(name);
-        if (topic == null) return null;
-        if (topic instanceof TableDefinition) return KSMLDSL.TABLES;
-        if (topic instanceof GlobalTableDefinition) return KSMLDSL.GLOBAL_TABLES;
-        return KSMLDSL.STREAMS;
+        return switch (topic) {
+            case null -> null;
+            case TableDefinition _ -> KSMLDSL.TABLES;
+            case GlobalTableDefinition _ -> KSMLDSL.GLOBAL_TABLES;
+            default -> KSMLDSL.STREAMS;
+        };
     }
 
     public void registerSavedName(String name, MetricTags tags) {
         savedNames.put(name, pipelineOf(tags));
+    }
+
+    // The names of all operations, which Kafka Streams uses for processors, stores and internal topics
+    public Set<String> operationNames() {
+        return Collections.unmodifiableSet(operationNames);
+    }
+
+    public void addOperationNames(Set<String> names) {
+        operationNames.addAll(names);
+    }
+
+    // The namespace, pipeline and branches of each operation, by operation name
+    public Map<String, ProcessorNodeLabels.Labels> operationLabels() {
+        return Collections.unmodifiableMap(operationLabels);
+    }
+
+    public void addOperationLabels(Map<String, ProcessorNodeLabels.Labels> labels) {
+        operationLabels.putAll(labels);
+    }
+
+    private String addOperationLabels(String name, MetricTags tags) {
+        String pipeline = null;
+        final var branches = new ArrayList<MetricTag>();
+        for (final var tag : tags) {
+            if (tag.key().equals(KSMLDSL.PIPELINE)) pipeline = tag.value();
+            if (isBranchTag(tag.key())) branches.add(tag);
+        }
+        operationLabels.put(name, new ProcessorNodeLabels.Labels(namespace(), pipeline, branches));
+        return name;
     }
 
     public boolean isSavedName(String name) {
@@ -87,29 +131,72 @@ public class TopologyResources extends TopologyBaseResources {
         return savedNames.get(name);
     }
 
-    // For example: pipeline "orders", or pipeline "orders" (branch2, branch1) for a nested branch
+    // For example: pipeline "orders", or pipeline "orders" (branch2, branch1) for branch 1 inside branch 2
     public static String pipelineOf(MetricTags tags) {
         String pipeline = null;
         final var branches = new ArrayList<String>();
         for (final var tag : tags) {
             // The pipelines map and branches tag their nodes with these keys
             if (tag.key().equals(KSMLDSL.PIPELINE)) pipeline = tag.value();
-            if (tag.key().equals(KSMLDSL.Operations.BRANCH)) branches.add(tag.value());
+            if (isBranchTag(tag.key())) branches.add(tag.value());
         }
         if (pipeline == null) return "an earlier pipeline";
         return "pipeline \"" + pipeline + "\"" + (branches.isEmpty() ? "" : " (" + String.join(", ", branches) + ")");
     }
 
-    public String getUniqueOperationName(MetricTags tags) {
-        final var basename = String.join("_", tags.stream().map(MetricTag::value).toArray(String[]::new));
-        return getUniqueOperationNameInternal(basename);
+    // A nested branch has the key "branch_2", "branch_3" and so on
+    static boolean isBranchTag(String key) {
+        return key.equals(KSMLDSL.Operations.BRANCH) || key.startsWith(KSMLDSL.Operations.BRANCH + "_");
     }
 
-    public String getUniqueOperationName(String name) {
-        return getUniqueOperationNameInternal(namespace() + "_" + name);
+    public String getUniqueOperationName(MetricTags tags) {
+        final var basename = String.join("_", tags.stream().map(MetricTag::value).toArray(String[]::new));
+        return addOperationLabels(getUniqueOperationNameInternal(basename), tags);
+    }
+
+    public String getUniqueOperationName(String name, MetricTags tags) {
+        return addOperationLabels(getUniqueOperationNameInternal(namespace() + "_" + name), tags);
+    }
+
+    // For example myapp_count_clicks_count, or myapp_count_clicks_count_2 for the second count, and
+    // myapp_count_clicks_branch1_branch2_count in branch 2 inside branch 1. Stores and internal
+    // topics are named after it, so it leaves out the step and stays the same when a step or pipeline is added.
+    public String getStoreOperationName(MetricTags tags, String type) {
+        final var parts = new ArrayList<String>();
+        parts.add(namespace());
+        for (final var tag : tags) {
+            if (tag.key().equals(KSMLDSL.PIPELINE) || isBranchTag(tag.key())) parts.add(tag.value());
+        }
+        parts.add(type);
+        // Count by the parts, so pipeline "a_branch1" and branch1 of pipeline "a" collide instead of counting on
+        final int count = storeOperationCounts.merge(List.copyOf(parts), 1, Integer::sum);
+        final var basename = String.join("_", parts);
+        final var name = count == 1 ? basename : basename + "_" + count;
+        // A suffix would make the name depend on the order of the pipelines again
+        if (operationNames.contains(name)) throw storeOperationNameCollision(name);
+        operationNames.add(name);
+        storeOperationNames.add(name);
+        storeOperationIndex.addOperation(name, name.substring(namespace().length() + 1), type, tags, true);
+        return addOperationLabels(name, tags);
+    }
+
+    // The name: of an operation with a store. A suffix would make its stores and topics depend on the order of the
+    // pipelines, so a name that is already used fails.
+    public String getExactStoreOperationName(String name, MetricTags tags) {
+        final var result = namespace() + "_" + name;
+        if (operationNames.contains(result)) throw storeOperationNameCollision(result);
+        operationNames.add(result);
+        storeOperationNames.add(result);
+        return addOperationLabels(result, tags);
+    }
+
+    private static TopologyException storeOperationNameCollision(String name) {
+        return new TopologyException("Operation name \"" + name + "\" is already used, and it is the name of an operation with a store."
+                + " Kafka Streams names stores and internal topics after it, so it can't get a suffix. Set a different name: on one of the operations.");
     }
 
     private String getUniqueOperationNameInternal(final String basename) {
+        if (storeOperationNames.contains(basename)) throw storeOperationNameCollision(basename);
         if (!operationNames.contains(basename)) {
             operationNames.add(basename);
             return basename;

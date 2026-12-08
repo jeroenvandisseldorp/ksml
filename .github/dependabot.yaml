@@ -20,19 +20,22 @@ updates:
     schedule:
       interval: "weekly"
     groups:
+      # GraalVM gets its own PR, see developerdocs/graalvm-version-pinning.md.
+      # Keep exclude-patterns: Dependabot picks the group with the highest score,
+      # and a group without "patterns" beats "org.graalvm.*".
+      graalvm:
+        patterns: [ "org.graalvm.*" ]
+      # Wire and the Apicurio and Confluent serdes print the registered schema text and
+      # write the bytes in front of each record, so an update can change both.
+      # ProtobufSchemaPrintingGoldenTest in the ksml module fails when that happens.
+      schema-serdes:
+        patterns: [ "com.squareup.wire:*", "io.apicurio:*", "io.confluent:*" ]
       dev-deps:
         dependency-type: "development"
+        exclude-patterns: [ "org.graalvm.*", "com.squareup.wire:*", "io.apicurio:*", "io.confluent:*" ]
       prod-deps:
         dependency-type: "production"
-    ignore:
-      # All GraalVM library bumps past 25.0.x are blocked on purpose, with no upper
-      # end to the range. Do not narrow this range without reading
-      # developerdocs/graalvm-version-pinning.md first - it explains a second,
-      # deeper problem found in GraalVM 25.3.4.1 (PR #701) on top of the original
-      # GraalPy 25.1/25.2 native-extension bug (#688), and what needs to be true
-      # before it is safe to widen this again.
-      - dependency-name: "org.graalvm.*:*"
-        versions: [ ">=25.1.0" ]
+        exclude-patterns: [ "org.graalvm.*", "com.squareup.wire:*", "io.apicurio:*", "io.confluent:*" ]
   - package-ecosystem: "pip"
     directory: "/"
     schedule:

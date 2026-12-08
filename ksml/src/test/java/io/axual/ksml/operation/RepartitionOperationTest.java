@@ -25,6 +25,7 @@ import io.stoatflow.core.topology.KStream;
 import io.stoatflow.core.topology.Repartitioned;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import static io.axual.ksml.operation.OperationTestSupport.key;
 import static io.axual.ksml.operation.OperationTestSupport.mockContext;

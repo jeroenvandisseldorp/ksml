@@ -26,7 +26,6 @@ import io.axual.ksml.data.schema.DataSchema;
 import io.axual.ksml.data.schema.NamedSchema;
 import io.axual.ksml.exception.ExecutionException;
 import io.axual.ksml.schema.SchemaLoader;
-import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.Map;
@@ -35,8 +34,18 @@ import java.util.TreeMap;
 @Slf4j
 public class SchemaLibrary {
     private final Map<String, Map<String, NamedSchema>> schemas = new TreeMap<>();
-    @Setter
     private String schemaDirectory = "";
+
+    /**
+     * Sets the folder to load schemas from. The schemas loaded from another folder are forgotten, so that a schema
+     * with the same name is loaded again from the new folder.
+     *
+     * @param schemaDirectory the folder with the schema files
+     */
+    public void schemaDirectory(String schemaDirectory) {
+        if (!schemaDirectory.equals(this.schemaDirectory)) schemas.clear();
+        this.schemaDirectory = schemaDirectory;
+    }
 
     public DataSchema getSchema(String schemaName, boolean allowNull) {
         // Look up the schema in the list of already loaded schemas. The process goes alphabetically, so any AVRO
@@ -55,22 +64,34 @@ public class SchemaLibrary {
     }
 
     public DataSchema getSchema(Notation notation, String schemaName, boolean allowNull) {
-        var notationSchemas = schemas.get(notation.name());
+        final var cacheKey = cacheKey(notation);
+        var notationSchemas = schemas.get(cacheKey);
         if (notationSchemas != null) {
             var schema = notationSchemas.get(schemaName);
             if (schema != null) return schema;
         }
 
-        if (notation.schemaParser() == null) return null;
+        final var lookup = notation.schemaLookup();
+        if (lookup != null) {
+            final var schema = lookup.resolve(schemaDirectory, schemaName);
+            if (schema != null) {
+                if (schema instanceof NamedSchema ns) {
+                    schemas.computeIfAbsent(cacheKey, k -> new TreeMap<>()).put(schemaName, ns);
+                }
+                return schema;
+            }
+        }
 
-        final var loader = new SchemaLoader(notation.name(), schemaDirectory, notation.filenameExtension());
-        final var schemaStr = loader.load(schemaName);
+        // A notation without a parser, such as Protobuf, loads its schemas only through its lookup
+        final var schemaStr = notation.schemaParser() != null
+                ? new SchemaLoader(notation.name(), schemaDirectory, notation.filenameExtension()).load(schemaName)
+                : null;
         if (schemaStr != null) {
             final var schema = notation.schemaParser().parse(schemaName + notation.filenameExtension(), schemaName, schemaStr);
             if (schema instanceof NamedSchema ns) {
                 if (notationSchemas == null) {
                     notationSchemas = new TreeMap<>();
-                    schemas.put(notation.name(), notationSchemas);
+                    schemas.put(cacheKey, notationSchemas);
                 }
                 notationSchemas.put(schemaName, ns);
             }
@@ -93,7 +114,8 @@ public class SchemaLibrary {
      */
     public DataSchema getOrFetchRemoteSchema(Notation notation, String topic, boolean isKey) {
         final var subject = topic + (isKey ? "-key" : "-value");
-        final var notationSchemas = schemas.get(notation.name());
+        final var cacheKey = cacheKey(notation);
+        final var notationSchemas = schemas.get(cacheKey);
         if (notationSchemas != null) {
             var schema = notationSchemas.get(subject);
             if (schema != null) {
@@ -104,9 +126,14 @@ public class SchemaLibrary {
 
         final var schema = notation.fetchRemoteSchema(topic, isKey);
         if (schema instanceof NamedSchema ns) {
-            if (notationSchemas == null) schemas.put(notation.name(), new TreeMap<>());
-            schemas.get(notation.name()).put(subject, ns);
+            if (notationSchemas == null) schemas.put(cacheKey, new TreeMap<>());
+            schemas.get(cacheKey).put(subject, ns);
         }
         return schema;
+    }
+
+    // Two notation entries of the same type can use two registries, so each entry gets its own cache
+    private static String cacheKey(Notation notation) {
+        return notation.entryName() != null ? notation.entryName() : notation.name();
     }
 }

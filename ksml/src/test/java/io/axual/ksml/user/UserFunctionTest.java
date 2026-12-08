@@ -21,6 +21,7 @@ package io.axual.ksml.user;
  */
 
 import io.axual.ksml.data.object.DataList;
+import io.axual.ksml.data.object.DataNull;
 import io.axual.ksml.data.object.DataString;
 import io.axual.ksml.data.object.DataTuple;
 import io.axual.ksml.data.type.DataType;
@@ -40,14 +41,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class UserFunctionTest {
 
     private static UserFunction function(ParameterDefinition[] parameters, List<String> storeNames) {
-        return new UserFunction("ns", "fn", parameters, UNKNOWN, storeNames);
+        return new UserFunction(UserTestSupport.definition(parameters, UNKNOWN, storeNames));
     }
 
     @Test
     @DisplayName("constructing a function with a null namespace throws TopologyException")
     void rejectsNullNamespace() {
         final var parameters = params(0);
-        assertThatThrownBy(() -> new UserFunction(null, "fn", parameters, UNKNOWN, List.of()))
+        assertThatThrownBy(() -> new UserFunction(UserTestSupport.definition(parameters, UNKNOWN, List.of()).withNamespace(null)))
                 .isInstanceOf(TopologyException.class)
                 .hasMessageContaining("namespace");
     }
@@ -56,7 +57,7 @@ class UserFunctionTest {
     @DisplayName("constructing a function with a null name throws TopologyException")
     void rejectsNullName() {
         final var parameters = params(0);
-        assertThatThrownBy(() -> new UserFunction("ns", null, parameters, UNKNOWN, List.of()))
+        assertThatThrownBy(() -> new UserFunction(UserTestSupport.definition(parameters, UNKNOWN, List.of()).withName(null)))
                 .isInstanceOf(TopologyException.class)
                 .hasMessageContaining("name");
     }
@@ -80,7 +81,7 @@ class UserFunctionTest {
                 new ParameterDefinition("fixed", DataType.UNKNOWN, false, null),
                 new ParameterDefinition("optional", DataType.UNKNOWN, true, null)
         };
-        assertThat(function(parameters, List.of()).fixedParameterCount).isEqualTo(1);
+        assertThat(function(parameters, List.of()).definition().fixedParameterCount()).isEqualTo(1);
     }
 
     @Test
@@ -126,6 +127,23 @@ class UserFunctionTest {
 
         assertThat(keyValue.key).isEqualTo(new DataString("k"));
         assertThat(keyValue.value).isEqualTo(new DataString("v"));
+    }
+
+    @Test
+    @DisplayName("convertToKeyValue makes a None key or value null, for a DataTuple and a DataList")
+    void convertToKeyValueMakesNoneNull() {
+        final var function = function(params(0), List.of());
+        final var list = new DataList(DataType.UNKNOWN);
+        list.add(new DataString());
+        list.add(DataNull.INSTANCE);
+
+        final var fromTuple = function.convertToKeyValue(new DataTuple(new DataString(), DataNull.INSTANCE), DataType.UNKNOWN, DataType.UNKNOWN);
+        final var fromList = function.convertToKeyValue(list, DataType.UNKNOWN, DataType.UNKNOWN);
+
+        assertThat(fromTuple.key).isNull();
+        assertThat(fromTuple.value).isNull();
+        assertThat(fromList.key).isNull();
+        assertThat(fromList.value).isNull();
     }
 
     @Test

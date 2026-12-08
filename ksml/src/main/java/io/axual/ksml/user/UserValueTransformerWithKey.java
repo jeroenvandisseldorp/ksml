@@ -32,6 +32,8 @@ import io.stoatflow.core.processor.FixedKeyProcessorContext;
 import io.stoatflow.core.topology.ValueTransformerWithKey;
 import org.jspecify.annotations.NonNull;
 
+import static io.axual.ksml.data.object.DataObject.nullIfNone;
+
 public class UserValueTransformerWithKey extends Invoker implements ValueTransformerWithKey<Object, Object, DataObject> {
     private static final NativeDataObjectMapper NATIVE_MAPPER = new DataObjectFlattener();
 
@@ -52,7 +54,7 @@ public class UserValueTransformerWithKey extends Invoker implements ValueTransfo
     }
 
     public DataObject transform(StateStores stores, Object key, Object value) {
-        return timeExecutionOf(() -> function.call(stores, NATIVE_MAPPER.toDataObject(key), NATIVE_MAPPER.toDataObject(value)));
+        return timeExecutionOf(() -> nullIfNone(function.call(function.withStores(stores), NATIVE_MAPPER.toDataObject(key), NATIVE_MAPPER.toDataObject(value))));
     }
 
     @Override

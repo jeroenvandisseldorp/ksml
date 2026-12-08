@@ -20,30 +20,53 @@ package io.axual.ksml.runner.backend;
  * =========================LICENSE_END==================================
  */
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import io.axual.ksml.client.admin.ResolvingAdmin;
 import io.axual.ksml.client.resolving.ResolvingClientConfig;
+import io.axual.ksml.definition.WindowStateStoreDefinition;
+import io.axual.ksml.exception.TopologyException;
 import io.axual.ksml.execution.ExecutionErrorHandler;
 import io.axual.ksml.metric.KsmlTagEnricher;
 import io.axual.ksml.runner.config.ApplicationServerConfig;
+import io.axual.ksml.TopologyGenerator;
+import io.axual.ksml.TopologyGenerator.GeneratedTableStore;
 import io.axual.ksml.runner.exception.RunnerException;
 import io.stoatflow.core.KafkaStreamsState;
 import io.stoatflow.core.StoatFlow;
+import io.axual.ksml.runner.streams.KSMLClientSupplier;
+import io.axual.ksml.store.StoreUpgrade;
+import io.axual.ksml.type.UserType;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.ListTopicsResult;
+import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.KafkaFuture;
+import org.apache.kafka.common.errors.TopicAuthorizationException;
+import org.apache.kafka.common.internals.KafkaFutureImpl;
+import io.stoatflow.core.CloseOptions;
 import io.stoatflow.core.config.StreamsConfig;
 import io.stoatflow.core.topology.Topology;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import io.stoatflow.core.state.BuiltInDslStoreSuppliers;
 import org.assertj.core.api.InstanceOfAssertFactories;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.mockito.Mockito;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.stubbing.Answer;
+import org.slf4j.LoggerFactory;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -53,17 +76,24 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Named.named;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -85,6 +115,9 @@ import static org.mockito.Mockito.when;
 @Slf4j
 @ExtendWith(MockitoExtension.class)
 class KafkaStreamsRunnerTest {
+
+    @TempDir
+    Path stateDirectory;
 
     static {
         final var minimalConfig = Map.of(
@@ -193,8 +226,8 @@ class KafkaStreamsRunnerTest {
                                                 "AnotherKey", "value",
                                                 StreamsConfig.STATE_DIR_CONFIG, "test-dir",
                                                 StreamsConfig.PRODUCTION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class,
-                                                StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class
-//                                                StreamsConfig.TOPOLOGY_OPTIMIZATION_CONFIG, StreamsConfig.OPTIMIZE
+                                                StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class,
+                                                StreamsConfig.PROCESSING_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class
                                         ),
                                         Set.of(
                                                 StreamsConfig.CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG
@@ -215,7 +248,7 @@ class KafkaStreamsRunnerTest {
                                                 StreamsConfig.STATE_DIR_CONFIG, "test-dir",
                                                 StreamsConfig.PRODUCTION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class,
                                                 StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class,
-//                                                StreamsConfig.TOPOLOGY_OPTIMIZATION_CONFIG, StreamsConfig.OPTIMIZE,
+                                                StreamsConfig.PROCESSING_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class,
                                                 StreamsConfig.APPLICATION_SERVER_CONFIG, "localhost:8080"
                                         ),
                                         Set.of(
@@ -233,8 +266,8 @@ class KafkaStreamsRunnerTest {
                                         Map.of(
                                                 StreamsConfig.STATE_DIR_CONFIG, "test-dir",
                                                 StreamsConfig.PRODUCTION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class,
-                                                StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class
-//                                                StreamsConfig.TOPOLOGY_OPTIMIZATION_CONFIG, StreamsConfig.OPTIMIZE
+                                                StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class,
+                                                StreamsConfig.PROCESSING_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class
                                         ),
                                         Set.of(
                                                 StreamsConfig.CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG
@@ -259,8 +292,8 @@ class KafkaStreamsRunnerTest {
                                                 StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "mock:9092",
                                                 StreamsConfig.STATE_DIR_CONFIG, "test-dir",
                                                 StreamsConfig.PRODUCTION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class,
-                                                StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class
-//                                                StreamsConfig.TOPOLOGY_OPTIMIZATION_CONFIG, StreamsConfig.OPTIMIZE
+                                                StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class,
+                                                StreamsConfig.PROCESSING_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class
                                         ),
                                         Set.of(
                                                 StreamsConfig.CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG,
@@ -329,7 +362,7 @@ class KafkaStreamsRunnerTest {
                 .storageDirectory("tmp")
                 .build();
 
-        var runner = new KafkaStreamsRunner(config, (topology, properties) -> mock(StoatFlow.class), mock(KsmlTagEnricher.class));
+        var runner = new KafkaStreamsRunner(config, (_, _) -> mock(StoatFlow.class), mock(KsmlTagEnricher.class));
 
         // Get the streams config
         var result = runner.getStreamsConfig(testCase.initialConfigs, testCase.storageDirectory, testCase.appServer);
@@ -347,6 +380,83 @@ class KafkaStreamsRunnerTest {
             String interceptors = (String) result.get(StreamsConfig.CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG);
             assertThat(interceptors).contains("io.axual.utils.headers.cleaning.AxualHeaderCleaningInterceptor");
         }
+    }
+
+    @ParameterizedTest
+    @DisplayName("A state.dir in the Kafka config is replaced by ksml.storageDirectory, with a warning when it differs")
+    @MethodSource("stateDirConfigs")
+    void stateDirInKafkaConfigIsReplacedWithWarning(String kafkaStateDir, boolean warns) {
+        final var config = KafkaStreamsRunner.Config.builder()
+                .definitions(Map.of())
+                .kafkaConfig(INPUT_CONFIG_WITHOUT_PATTERNS)
+                .storageDirectory("tmp")
+                .build();
+        final var runner = new KafkaStreamsRunner(config, (_, _) -> mock(StoatFlow.class), mock(KsmlTagEnricher.class));
+        final var initialConfigs = new HashMap<>(INPUT_CONFIG_WITHOUT_PATTERNS);
+        if (kafkaStateDir != null) initialConfigs.put(StreamsConfig.STATE_DIR_CONFIG, kafkaStateDir);
+
+        final var logger = (Logger) LoggerFactory.getLogger(KafkaStreamsRunner.class);
+        final var appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        final Map<String, Object> result;
+        try {
+            result = runner.getStreamsConfig(initialConfigs, "/ksml/state", null);
+        } finally {
+            logger.detachAppender(appender);
+        }
+
+        assertThat(result).containsEntry(StreamsConfig.STATE_DIR_CONFIG, "/ksml/state");
+        final var warnings = appender.list.stream()
+                .filter(event -> event.getLevel() == Level.WARN)
+                .map(ILoggingEvent::getFormattedMessage)
+                .toList();
+        if (warns) {
+            assertThat(warnings).singleElement().asString()
+                    .contains(StreamsConfig.STATE_DIR_CONFIG, kafkaStateDir, "ksml.storageDirectory", "/ksml/state");
+        } else {
+            assertThat(warnings).isEmpty();
+        }
+    }
+
+    @Test
+    @DisplayName("An exception handler in the Kafka config is replaced by the KSML handler, with a warning")
+    void exceptionHandlerInKafkaConfigIsReplacedWithWarning() {
+        final var config = KafkaStreamsRunner.Config.builder()
+                .definitions(Map.of())
+                .kafkaConfig(INPUT_CONFIG_WITHOUT_PATTERNS)
+                .storageDirectory("tmp")
+                .build();
+        final var runner = new KafkaStreamsRunner(config, (_, _) -> mock(StoatFlow.class), mock(KsmlTagEnricher.class));
+        final var initialConfigs = new HashMap<>(INPUT_CONFIG_WITHOUT_PATTERNS);
+        initialConfigs.put(StreamsConfig.PROCESSING_EXCEPTION_HANDLER_CLASS_CONFIG, "io.stoatflow.core.exception.LogAndContinueProcessingExceptionHandler");
+        initialConfigs.put(StreamsConfig.PRODUCTION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class.getName());
+
+        final var logger = (Logger) LoggerFactory.getLogger(KafkaStreamsRunner.class);
+        final var appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        final Map<String, Object> result;
+        try {
+            result = runner.getStreamsConfig(initialConfigs, "/ksml/state", null);
+        } finally {
+            logger.detachAppender(appender);
+        }
+
+        assertThat(result).containsEntry(StreamsConfig.PROCESSING_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class);
+        final var warnings = appender.list.stream()
+                .filter(event -> event.getLevel() == Level.WARN)
+                .map(ILoggingEvent::getFormattedMessage)
+                .toList();
+        assertThat(warnings).singleElement().asString()
+                .contains(StreamsConfig.PROCESSING_EXCEPTION_HANDLER_CLASS_CONFIG, "LogAndContinueProcessingExceptionHandler", "ksml.errorHandling");
+    }
+
+    static Stream<Arguments> stateDirConfigs() {
+        return Stream.of(
+                Arguments.of(named("another state.dir", "/data/state"), true),
+                Arguments.of(named("the same state.dir", "/ksml/state"), false),
+                Arguments.of(named("no state.dir", null), false));
     }
 
     /**
@@ -497,7 +607,7 @@ class KafkaStreamsRunnerTest {
                 .storageDirectory("tmp")
                 .build();
 
-        var runner = new KafkaStreamsRunner(config, (topology, properties) -> mock(StoatFlow.class), mock(KsmlTagEnricher.class));
+        var runner = new KafkaStreamsRunner(config, (_, _) -> mock(StoatFlow.class), mock(KsmlTagEnricher.class));
 
         // Apply the interceptor logic
         runner.addCleanupInterceptor(testCase.configPrefix, testCase.inputConfig, testCase.addConfigIfMissing);
@@ -511,22 +621,20 @@ class KafkaStreamsRunnerTest {
 
     /**
      * Tests error handling in the KafkaStreamsRunner.
-     * 
+     *
      * <p>This test verifies that:</p>
      * <ul>
      *     <li>When Kafka Streams is in an {@code ERROR} state, the runner reports a {@code FAILED} state</li>
+     *     <li>The runner closes the Kafka Streams instance with a bounded timeout, also in the {@code ERROR} state</li>
      *     <li>The runner throws a {@code RunnerException} when in a failed state</li>
-     *     <li>The runner properly starts and stops the Kafka Streams instance</li>
      * </ul>
      */
     @Test
     @DisplayName("Test error handling")
     void testErrorHandling() throws Exception {
         final var mockStreams = mock(StoatFlow.class);
-        AtomicReference<KafkaStreamsState> streamState = new AtomicReference<>(KafkaStreamsState.CREATED);
-
-        // Mock the state method to return the current state from the AtomicReference
-        when(mockStreams.kafkaStreamsState()).thenAnswer(inv -> streamState.get());
+        // Kafka Streams went to ERROR, for example after an uncaught exception in a pipeline function
+        when(mockStreams.kafkaStreamsState()).thenReturn(KafkaStreamsState.ERROR);
 
         // Create a runner with the mock
         final var config = KafkaStreamsRunner.Config.builder()
@@ -535,41 +643,62 @@ class KafkaStreamsRunnerTest {
                 .storageDirectory("tmp")
                 .build();
 
-        var runner = new KafkaStreamsRunner(config, (topology, properties) -> mockStreams, mock(KsmlTagEnricher.class));
+        var runner = new KafkaStreamsRunner(config, (_, _) -> mockStreams, mock(KsmlTagEnricher.class));
         runner.setSleepDurations(10, 10);
 
-        // Set up a thread to run the runner
-        final var thread = new Thread(runner);
-
+        final var executor = Executors.newSingleThreadExecutor();
         try {
-            // Start in ERROR state
-            streamState.set(KafkaStreamsState.ERROR);
+            final var future = CompletableFuture.runAsync(runner, executor);
 
-            // Start the runner
-            thread.start();
-
-            // Wait for the thread to complete or timeout
-            thread.join(1000);
-
-            // Verify that the runner is not running
+            // The runner fails with a RunnerException
+            assertThat(future)
+                    .failsWithin(Duration.ofSeconds(5))
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingCause()
+                    .isInstanceOf(RunnerException.class)
+                    .withMessage("Kafka Streams is in a failed state");
             assertThat(runner.isRunning()).isFalse();
             assertThat(runner.getState()).isEqualTo(Runner.State.FAILED);
 
-            // Verify that start was called
             verify(mockStreams).start();
-
-            // We don't verify close() because the runner throws an exception before close() is called
-            // This is expected behavior when the streams are in ERROR state
-        } catch (Exception e) {
-            // If the thread throws an exception, make sure it's a RunnerException
-            assertThat(e).isInstanceOf(RunnerException.class)
-                    .hasMessage("Kafka Streams is in a failed state");
+            // A client in ERROR still holds resources and threads, so it must be closed too
+            verify(mockStreams).close(any(CloseOptions.class));
         } finally {
-            // Make sure the thread is stopped
-            if (thread.isAlive()) {
-                runner.stop();
-                thread.join(1000);
-            }
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    @DisplayName("A failure is reported even when close() changes the Kafka Streams state")
+    void testErrorReportedWhenCloseChangesState() throws Exception {
+        final var mockStreams = mock(StoatFlow.class);
+        final var streamState = new AtomicReference<>(KafkaStreamsState.ERROR);
+        when(mockStreams.kafkaStreamsState()).thenAnswer(_ -> streamState.get());
+        // A future Kafka version could leave ERROR on close()
+        when(mockStreams.close(any(CloseOptions.class))).thenAnswer(_ -> {
+            streamState.set(KafkaStreamsState.NOT_RUNNING);
+            return true;
+        });
+
+        final var config = KafkaStreamsRunner.Config.builder()
+                .definitions(Map.of())
+                .kafkaConfig(INPUT_CONFIG_WITHOUT_PATTERNS)
+                .storageDirectory("tmp")
+                .build();
+        var runner = new KafkaStreamsRunner(config, (_, _) -> mockStreams, mock(KsmlTagEnricher.class));
+        runner.setSleepDurations(10, 10);
+
+        final var executor = Executors.newSingleThreadExecutor();
+        try {
+            assertThat(CompletableFuture.runAsync(runner, executor))
+                    .failsWithin(Duration.ofSeconds(5))
+                    .withThrowableOfType(ExecutionException.class)
+                    .havingCause()
+                    .isInstanceOf(RunnerException.class);
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
@@ -597,44 +726,44 @@ class KafkaStreamsRunnerTest {
 //        var runner = new KafkaStreamsRunner(config, (topology, properties) -> mockStreams, mock(KsmlTagEnricher.class));
 //
 //        // Test all state mappings
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.CREATED);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.CREATED);
 //        assertThat(runner.getState()).isEqualTo(Runner.State.CREATED);
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.REBALANCING);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.REBALANCING);
 //        assertThat(runner.getState()).isEqualTo(Runner.State.STARTING);
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.RUNNING);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.RUNNING);
 //        assertThat(runner.getState()).isEqualTo(Runner.State.STARTED);
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.PENDING_SHUTDOWN);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.PENDING_SHUTDOWN);
 //        assertThat(runner.getState()).isEqualTo(Runner.State.STOPPING);
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.NOT_RUNNING);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.NOT_RUNNING);
 //        assertThat(runner.getState()).isEqualTo(Runner.State.STOPPED);
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.PENDING_ERROR);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.PENDING_ERROR);
 //        assertThat(runner.getState()).isEqualTo(Runner.State.FAILED);
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.ERROR);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.ERROR);
 //        assertThat(runner.getState()).isEqualTo(Runner.State.FAILED);
 //
 //        // Test isRunning method
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.CREATED);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.CREATED);
 //        assertThat(runner.isRunning()).isFalse();
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.REBALANCING);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.REBALANCING);
 //        assertThat(runner.isRunning()).isTrue();
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.RUNNING);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.RUNNING);
 //        assertThat(runner.isRunning()).isTrue();
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.PENDING_SHUTDOWN);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.PENDING_SHUTDOWN);
 //        assertThat(runner.isRunning()).isTrue();
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.NOT_RUNNING);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.NOT_RUNNING);
 //        assertThat(runner.isRunning()).isFalse();
 //
-//        when(mockStreams.state()).thenReturn(StoatFlow.State.ERROR);
+//        when(mockStreams.kafkaStreamsState()).thenReturn(StoatFlow.State.ERROR);
 //        assertThat(runner.isRunning()).isFalse();
 //    }
 
@@ -654,18 +783,16 @@ class KafkaStreamsRunnerTest {
     void testStreamsRunner() throws Exception {
         final var mockStreams = mock(StoatFlow.class);
         AtomicReference<KafkaStreamsState> streamState = new AtomicReference<>(KafkaStreamsState.CREATED);
-        lenient().doAnswer(a -> streamState.get()).when(mockStreams).kafkaStreamsState();
+        lenient().doAnswer(_ -> streamState.get()).when(mockStreams).kafkaStreamsState();
 
         final var closeAnswer = new Answer<>() {
             @Override
             public Object answer(final InvocationOnMock invocation) throws Throwable {
                 streamState.set(KafkaStreamsState.NOT_RUNNING);
-                return invocation.getRawArguments().length == 0 ? null : Boolean.TRUE;
+                return Boolean.TRUE;
             }
         };
-        lenient().doAnswer(closeAnswer).when(mockStreams).close();
-//        lenient().doAnswer(closeAnswer).when(mockStreams).close(any(Duration.class));
-//        lenient().doAnswer(closeAnswer).when(mockStreams).close(any(StoatFlow.CloseOptions.class));
+        lenient().doAnswer(closeAnswer).when(mockStreams).close(any(CloseOptions.class));
 
 
         final var mockStreamsSupplier = new MockStreamsSupplier(mockStreams);
@@ -708,7 +835,7 @@ class KafkaStreamsRunnerTest {
 
             Awaitility.await("Wait for start() to be called")
                     .atMost(Duration.ofSeconds(30))
-                    .untilAsserted(() -> verify(mockStreams, Mockito.times(1)).start());
+                    .untilAsserted(() -> verify(mockStreams, times(1)).start());
             assertThat(future)
                     .as("Future should not have finished yet")
                     .isNotDone();
@@ -722,6 +849,7 @@ class KafkaStreamsRunnerTest {
             Awaitility.await("Wait for runner to stop")
                     .atMost(Duration.ofSeconds(30))
                     .until(future::isDone);
+            verify(mockStreams).close(any(CloseOptions.class));
         } finally {
             executor.shutdownNow();
             executor.awaitTermination(5, TimeUnit.SECONDS);
@@ -759,4 +887,126 @@ class KafkaStreamsRunnerTest {
         }
     }
 
+    @Test
+    @DisplayName("checks the KSML 1.x store state in the state directory of the application")
+    void checksKsml1StoreStateOfApplication() {
+        final var props = new HashMap<String, Object>(INPUT_CONFIG_WITHOUT_PATTERNS);
+        props.put(StreamsConfig.STATE_DIR_CONFIG, stateDirectory.toString());
+        final var windowStore = new WindowStateStoreDefinition("window_store", true, true, Duration.ofHours(1), Duration.ofMinutes(1), false, UserType.UNKNOWN, UserType.UNKNOWN, false, true);
+
+        KafkaStreamsRunner.checkKsml1StoreState(new StreamsConfig(props), "test-id", List.of(windowStore), List.of(windowStore), List.of(),
+                new StoreUpgrade.TopologyNames(List.of(windowStore.name()), List.of(), List.of("test")), false, List::of);
+
+        assertThat(stateDirectory.resolve("test-id").resolve(StoreUpgrade.MARKER_FILE)).exists();
+    }
+
+    @Test
+    @DisplayName("lists the topics of the cluster for the KSML 1.x state check, and closes the admin client")
+    void listsTopics() {
+        final var admin = mock(Admin.class);
+        final var result = mock(ListTopicsResult.class);
+        when(result.names()).thenReturn(KafkaFuture.completedFuture(Set.of("test-id-store-changelog")));
+        when(admin.listTopics()).thenReturn(result);
+
+        assertThat(KafkaStreamsRunner.listTopics(new StreamsConfig(INPUT_CONFIG_WITHOUT_PATTERNS), _ -> admin)).containsExactly("test-id-store-changelog");
+        verify(admin).close();
+    }
+
+    static Stream<Arguments> listTopicsFailures() {
+        return Stream.of(
+                Arguments.of(named("listing fails", (Function<StreamsConfig, Admin>) _ -> {
+                    final var admin = mock(Admin.class);
+                    final var result = mock(ListTopicsResult.class);
+                    final var future = new KafkaFutureImpl<Set<String>>();
+                    future.completeExceptionally(new TopicAuthorizationException("not allowed"));
+                    when(result.names()).thenReturn(future);
+                    when(admin.listTopics()).thenReturn(result);
+                    return admin;
+                })),
+                Arguments.of(named("admin client can't be created", (Function<StreamsConfig, Admin>) _ -> {
+                    throw new KafkaException("Failed to create new KafkaAdminClient");
+                })));
+    }
+
+    @ParameterizedTest
+    @MethodSource("listTopicsFailures")
+    @DisplayName("throws a KSML error when it can't list the topics, for the KSML 1.x state check to handle")
+    void throwsWhenTopicsCantBeListed(Function<StreamsConfig, Admin> adminFactory) {
+        final var streamsConfig = new StreamsConfig(INPUT_CONFIG_WITHOUT_PATTERNS);
+
+        assertThatThrownBy(() -> KafkaStreamsRunner.listTopics(streamsConfig, adminFactory))
+                .isInstanceOf(io.axual.ksml.exception.ExecutionException.class)
+                .hasMessageMatching(".*Could not list the topics of the cluster: (not allowed|Failed to create new KafkaAdminClient)");
+    }
+
+    @Test
+    @DisplayName("creates the admin client of the KSML 1.x state check with the client supplier of Kafka Streams")
+    void createsAdminWithClientSupplierOfKafkaStreams() {
+        final var props = new HashMap<String, Object>(INPUT_CONFIG_WITH_CURRENT_PATTERNS);
+        props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
+        props.put(StreamsConfig.DEFAULT_CLIENT_SUPPLIER_CONFIG, KSMLClientSupplier.class.getCanonicalName());
+
+        try (final var admin = KafkaStreamsRunner.createAdmin(new StreamsConfig(props))) {
+            assertThat(admin).isInstanceOf(ResolvingAdmin.class);
+        }
+    }
+
+    static Stream<Arguments> wipesTasksData() {
+        return Stream.of(
+                // StoatFlow defaults to exactly-once, unlike Kafka Streams
+                Arguments.of(named("at least once", Map.of(StreamsConfig.PROCESSING_GUARANTEE_CONFIG, "at_least_once")), false),
+                Arguments.of(named("exactly once", Map.of(StreamsConfig.PROCESSING_GUARANTEE_CONFIG, "exactly_once_v2")), true));
+    }
+
+    @ParameterizedTest
+    @MethodSource("wipesTasksData")
+    @DisplayName("knows when Kafka Streams deletes a task whose logged store has no changelog offset")
+    void wipesTasks(Map<String, Object> config, boolean expected) {
+        final var props = new HashMap<String, Object>(INPUT_CONFIG_WITHOUT_PATTERNS);
+        props.putAll(config);
+
+        assertThat(KafkaStreamsRunner.wipesTasks(new StreamsConfig(props))).isEqualTo(expected);
+    }
+
+    static Stream<Arguments> storeFormatData() {
+        return Stream.of(
+                Arguments.of(named("HEADERS", "HEADERS"), true),
+                Arguments.of(named("headers in lower case", "headers"), true),
+                Arguments.of(named("DEFAULT", "DEFAULT"), false),
+                Arguments.of(named("not set", null), false));
+    }
+
+    @ParameterizedTest
+    @DisplayName("dsl.store.format decides whether declared stores use the headers-aware format")
+    @MethodSource("storeFormatData")
+    void headersStoreFormat(String storeFormat, boolean expected) {
+        final var props = new HashMap<String, Object>(INPUT_CONFIG_WITHOUT_PATTERNS);
+        if (storeFormat != null) props.put(StreamsConfig.DSL_STORE_FORMAT_CONFIG, storeFormat);
+
+        assertThat(KafkaStreamsRunner.headersStoreFormat(new StreamsConfig(props))).isEqualTo(expected);
+    }
+
+    // default.dsl.store is deprecated, but Kafka Streams still reads it, so the test uses its name
+    static Stream<Arguments> dslStoresInMemoryData() {
+        final var inMemory = BuiltInDslStoreSuppliers.InMemoryDslStoreSuppliers.class.getName();
+        final var rocksDb = BuiltInDslStoreSuppliers.RocksDBDslStoreSuppliers.class.getName();
+        return Stream.of(
+                Arguments.of(named("not set", Map.of()), false),
+                Arguments.of(named("in-memory suppliers", Map.of(StreamsConfig.DSL_STORE_SUPPLIERS_CLASS_CONFIG, inMemory)), true),
+                Arguments.of(named("RocksDB suppliers", Map.of(StreamsConfig.DSL_STORE_SUPPLIERS_CLASS_CONFIG, rocksDb)), false),
+                Arguments.of(named("default.dsl.store in_memory", Map.of("default.dsl.store", "in_memory")), true),
+                Arguments.of(named("suppliers class over default.dsl.store", Map.of(
+                        StreamsConfig.DSL_STORE_SUPPLIERS_CLASS_CONFIG, rocksDb,
+                        "default.dsl.store", "in_memory")), false));
+    }
+
+    @ParameterizedTest
+    @MethodSource("dslStoresInMemoryData")
+    @DisplayName("knows when Kafka Streams makes the stores it chooses the type of in-memory")
+    void dslStoresInMemory(Map<String, Object> config, boolean expected) {
+        final var props = new HashMap<String, Object>(INPUT_CONFIG_WITHOUT_PATTERNS);
+        props.putAll(config);
+
+        assertThat(KafkaStreamsRunner.dslStoresInMemory(new StreamsConfig(props))).isEqualTo(expected);
+    }
 }

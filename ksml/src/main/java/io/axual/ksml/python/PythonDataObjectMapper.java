@@ -21,6 +21,7 @@ package io.axual.ksml.python;
  */
 
 import io.axual.ksml.data.exception.DataException;
+import io.axual.ksml.data.mapper.NativeDataObjectMapper;
 import io.axual.ksml.data.object.DataNull;
 import io.axual.ksml.data.object.DataObject;
 import io.axual.ksml.data.type.DataType;
@@ -32,25 +33,25 @@ import org.graalvm.polyglot.Value;
 import java.util.ArrayList;
 import java.util.Arrays;
 
-public class PythonDataObjectMapper extends NativeDataObjectMapperWithSchema {
+public class PythonDataObjectMapper extends NativeDataObjectMapper {
     private static final PythonNativeMapper NATIVE_MAPPER = new PythonNativeMapper();
     // null means: look up the current context lazily instead
     private final Context context;
 
-    public PythonDataObjectMapper(boolean includeSchemaInfo) {
-        this(includeSchemaInfo, null);
+    public PythonDataObjectMapper() {
+        this(null);
     }
 
-    public PythonDataObjectMapper(boolean includeSchemaInfo, Context context) {
-        super(includeSchemaInfo, includeSchemaInfo ? new PythonDataObjectMapper(false, context) : null);
+    public PythonDataObjectMapper(Context context) {
         this.context = context;
     }
 
     @Override
     public DataObject toDataObject(DataType expected, Object object) {
         // If we got a polyglot Value object, then convert it below before letting the remainder be
-        // handled by the superclass
-        object = NATIVE_MAPPER.fromPython(object);
+        // handled by the superclass. The expected type decides how a Python number is read; a union
+        // is resolved per member below.
+        object = NATIVE_MAPPER.fromPython(expected instanceof UnionType ? null : expected, object);
 
         // If we expect a union dataType, then check its value types, else convert by value.
         if (expected instanceof UnionType unionType)

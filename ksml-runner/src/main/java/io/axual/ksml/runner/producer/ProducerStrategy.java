@@ -45,9 +45,11 @@ public class ProducerStrategy {
     private final UserPredicate until;
     @Getter
     private long messagesProduced = 0;
+    // Records skipped after a serialization error count for the message count, so a fixed count always ends
+    private long messagesSkipped = 0;
     private boolean untilTriggered = false;
 
-    public ProducerStrategy(PythonContext context, String namespace, String name, MetricTags tags, ProducerDefinition definition) {
+    public ProducerStrategy(PythonContext context, String name, MetricTags tags, ProducerDefinition definition) {
         // If interval, messageCount and until are not defined, then only produce one message
         once = (definition.interval() == null && definition.messageCount() == null && definition.until() == null);
         if (once) {
@@ -78,22 +80,20 @@ public class ProducerStrategy {
         interval = definition.interval() != null ? definition.interval() : Duration.ofMillis(0);
 
         // Set up the message validator
-        condition = userPredicateFrom(definition.condition(), context, namespace, name, tags);
+        condition = userPredicateFrom(definition.condition(), context, name, tags);
 
         // Set up the user function that - when returns true - halts the producer
-        until = userPredicateFrom(definition.until(), context, namespace, name, tags);
+        until = userPredicateFrom(definition.until(), context, name, tags);
     }
 
-    private UserPredicate userPredicateFrom(FunctionDefinition function, PythonContext context, String namespace, String name, MetricTags tags) {
+    private UserPredicate userPredicateFrom(FunctionDefinition function, PythonContext context, String name, MetricTags tags) {
         if (function == null) return null;
-        return new UserPredicate(
-                PythonFunction.forPredicate(context, namespace, function.name() != null ? function.name() : name, function),
-                tags);
+        return new UserPredicate(PythonFunction.forPredicate(context, function.withNameIfNotSet(name)), tags);
     }
 
     public boolean shouldReschedule() {
         // Reschedule if not once, not all messages were produced yet and until never returned true
-        return !once && (messageCount == INFINITE || messagesProduced < messageCount) && !untilTriggered;
+        return !once && (messageCount == INFINITE || messagesProduced + messagesSkipped < messageCount) && !untilTriggered;
     }
 
     public boolean validateMessage(DataObject key, DataObject value) {
@@ -110,10 +110,14 @@ public class ProducerStrategy {
 
     public long batchSize() {
         if (messageCount == INFINITE) return batchSize;
-        return Math.min(batchSize, messageCount - messagesProduced);
+        return Math.min(batchSize, messageCount - messagesProduced - messagesSkipped);
     }
 
     public void successfullyProducedOneMessage() {
         messagesProduced++;
+    }
+
+    public void skippedOneMessage() {
+        messagesSkipped++;
     }
 }

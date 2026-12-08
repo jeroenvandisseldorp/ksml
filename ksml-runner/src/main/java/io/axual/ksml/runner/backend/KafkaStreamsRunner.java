@@ -22,37 +22,68 @@ package io.axual.ksml.runner.backend;
 
 
 import io.axual.ksml.TopologyGenerator;
+import io.axual.ksml.TopologyGenerator.GeneratedTableStore;
 import io.axual.ksml.client.resolving.ResolvingClientConfig;
+import io.axual.ksml.client.resolving.TopicResolver;
+import io.axual.ksml.definition.StateStoreDefinition;
+import io.axual.ksml.exception.ExecutionException;
+import io.axual.ksml.exception.TopologyException;
 import io.axual.ksml.execution.ExecutionContext;
 import io.axual.ksml.execution.ExecutionErrorHandler;
+import io.axual.ksml.generator.InternalTopics;
 import io.axual.ksml.generator.TopologyDefinition;
 import io.axual.ksml.metric.KsmlMetricsReporter;
 import io.axual.ksml.metric.KsmlTagEnricher;
+import io.axual.ksml.metric.ProcessorNodeLabels;
 import io.axual.ksml.python.PythonContextConfig;
 import io.axual.ksml.runner.config.ApplicationServerConfig;
 import io.axual.ksml.runner.exception.RunnerException;
+import io.axual.ksml.runner.prometheus.StreamsMetricLabels;
 import io.axual.ksml.runner.streams.KSMLClientSupplier;
+import io.axual.ksml.store.StoreUpgrade;
+import io.axual.ksml.store.StoreUpgrade.SharedJoinStore;
 import io.axual.utils.headers.cleaning.AxualHeaderCleaningInterceptor;
 import io.stoatflow.core.StateListener;
 import io.stoatflow.core.StoatFlow;
-import io.stoatflow.core.config.StreamsConfig;
-import io.stoatflow.core.config.TopologyConfig;
-import io.stoatflow.core.topology.StreamsBuilder;
-import io.stoatflow.core.topology.Topology;
+import io.stoatflow.core.config.DslStoreFormat;
+import io.stoatflow.core.config.KafkaClientConfigResolverKt;
+import io.stoatflow.core.config.ProcessingGuarantee;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.clients.CommonClientConfigs;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.utils.Utils;
+import io.stoatflow.core.CloseOptions;
+import io.stoatflow.core.topology.StreamsBuilder;
+import io.stoatflow.core.config.StreamsConfig;
+import io.stoatflow.core.topology.Topology;
+import io.stoatflow.core.config.TopologyConfig;
+import io.stoatflow.core.topology.TopologyDescription;
+import io.stoatflow.core.topology.Materialized;
+import io.stoatflow.core.state.BuiltInDslStoreSuppliers;
+import io.stoatflow.core.state.DslStoreSuppliers;
 
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Implementation of the Runner interface that manages Kafka Streams applications.
@@ -71,14 +102,66 @@ import java.util.function.BiFunction;
  * lifecycle through the Runner interface methods.</p>
  */
 @Slf4j
-public class KafkaStreamsRunner implements Runner {
-    private static final String CLEANUP_INTERCEPTOR_CLASS_NAME = AxualHeaderCleaningInterceptor.class.getCanonicalName();
+public class KafkaStreamsRunner implements Runner, AutoCloseable {
+    /**
+     * Maximum time to close Kafka Streams, including the final commit. With the 5 s shutdown hook
+     * margin the total is 25 s, which fits the default Kubernetes termination grace period of 30 s.
+     */
+    public static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(20);
+    // The limit of Kafka's own topic name check (org.apache.kafka.common.internals.Topic)
+    private static final int MAX_TOPIC_NAME_LENGTH = 249;
+
     @Getter
     private final StoatFlow kafkaStreams;
+    // Holds the Python contexts that the topology runs in, closed after Kafka Streams; null without a generated topology
+    private final TopologyGenerator topologyGenerator;
+    // For the application_id label of the metrics of Kafka Streams, see metricLabels()
+    private final String streamsApplicationId;
+    private final String streamsClientId;
     private final AtomicBoolean stopRunning = new AtomicBoolean(false);
     // Default sleep durations that can be overridden in tests
     private long startupSleepMs = 1000;
     private long pollingSleepMs = 200;
+
+    /**
+     * Configuration record for the KafkaStreamsRunner.
+     *
+     * @param definitions         Map of topology definitions to be used in the Kafka Streams application
+     * @param storageDirectory    Directory where Kafka Streams will store its state
+     * @param appServer           Configuration for the application server (used for interactive queries)
+     * @param kafkaConfig         Kafka configuration properties
+     * @param pythonContextConfig Configuration for the Python execution context
+     * @param allowUnusedKsml1State Whether to start without the KSML 1.x state that no store of the topology uses
+     */
+    @Builder
+    public record Config(Map<String, TopologyDefinition> definitions,
+                         String storageDirectory,
+                         ApplicationServerConfig appServer,
+                         Map<String, String> kafkaConfig,
+                         PythonContextConfig pythonContextConfig,
+                         boolean allowUnusedKsml1State) {
+        public Config(
+                final Map<String, TopologyDefinition> definitions,
+                final String storageDirectory,
+                final ApplicationServerConfig appServer,
+                final Map<String, String> kafkaConfig,
+                final PythonContextConfig pythonContextConfig,
+                final boolean allowUnusedKsml1State) {
+            this.definitions = definitions;
+            this.storageDirectory = storageDirectory;
+            this.appServer = appServer;
+
+            var processedKafkaConfig = new HashMap<>(kafkaConfig);
+            // Check if a resolving client is required
+            if (ResolvingClientConfig.configRequiresResolving(processedKafkaConfig)) {
+                log.info("Using resolving Kafka clients");
+                processedKafkaConfig.put(StreamsConfig.DEFAULT_CLIENT_SUPPLIER_CONFIG, KSMLClientSupplier.class.getCanonicalName());
+            }
+            this.kafkaConfig = processedKafkaConfig;
+            this.pythonContextConfig = pythonContextConfig;
+            this.allowUnusedKsml1State = allowUnusedKsml1State;
+        }
+    }
 
     /**
      * Creates a new KafkaStreamsRunner with the provided configuration.
@@ -86,36 +169,47 @@ public class KafkaStreamsRunner implements Runner {
      * @param config The configuration for the Kafka Streams application
      */
     public KafkaStreamsRunner(Config config) {
-        this(config, StoatFlow.Companion::fromBuilder);
+        this(config, StoatFlow.Companion::fromBuilder, KafkaStreamsRunner::createAdmin);
     }
 
     /**
-     * Package private constructor that allows tests to inject a factory for creating KafkaStreams instances.
+     * Package private constructor that allows tests to inject factories for creating KafkaStreams instances and the
+     * admin client of the KSML 1.x state check.
      *
      * @param config              The configuration for the Kafka Streams application
      * @param kafkaStreamsFactory Factory function for creating KafkaStreams instances
+     * @param adminFactory        Factory function for the admin client that lists the topics
      */
-    KafkaStreamsRunner(Config config, BiFunction<StreamsConfig, StreamsBuilder, StoatFlow> kafkaStreamsFactory) {
+    KafkaStreamsRunner(Config config, BiFunction<StreamsConfig, StreamsBuilder, StoatFlow> kafkaStreamsFactory, Function<StreamsConfig, Admin> adminFactory) {
         log.info("Constructing Kafka Backend");
 
         final var streamsProps = getStreamsConfig(config.kafkaConfig, config.storageDirectory, config.appServer);
+        streamsApplicationId = (String) streamsProps.get(StreamsConfig.APPLICATION_ID_CONFIG);
+        streamsClientId = clientId(streamsProps);
 
         final var defaultAppId = "ksmlApplicationId";
         final var applicationId = config.kafkaConfig != null ? config.kafkaConfig.getOrDefault(StreamsConfig.APPLICATION_ID_CONFIG, defaultAppId) : defaultAppId;
 
-//        final var streamsConfig = new StreamsConfig((String)streamsProps.getOrDefault(StreamsConfig.APPLICATION_ID_CONFIG, "someid"));
         final var streamsConfig = StreamsConfig.fromMap(streamsProps).build();
         final var topologyConfig = new TopologyConfig(streamsConfig);
         final var streamsBuilder = new StreamsBuilder(topologyConfig);
-//        final var optimize = streamsProps.getOrDefault(StreamsConfig.TOPOLOGY_OPTIMIZATION_CONFIG, StreamsConfig.OPTIMIZE);
-        final var topologyGenerator = new TopologyGenerator(applicationId, true, config.pythonContextConfig());
-        final var topology = topologyGenerator.create(streamsBuilder, config.definitions);
+        topologyGenerator = new TopologyGenerator(applicationId, true, config.pythonContextConfig(), headersStoreFormat(streamsConfig));
+        final Topology topology;
+        try {
+            topology = topologyGenerator.create(streamsBuilder, config.definitions);
+            checkGeneratedTableStores(topologyGenerator.generatedTableStores());
+            checkInternalTopicNames(topologyGenerator.internalTopics(), config.kafkaConfig);
+            checkKsml1StoreState(streamsConfig, applicationId, topologyGenerator.upgradeCheckedStores(), topologyGenerator.userStateStores(), topologyGenerator.sharedJoinStores(), topologyGenerator.upgradeTopologyNames(),
+                    config.allowUnusedKsml1State(), () -> listTopics(streamsConfig, adminFactory));
+            ProtobufKsml1StateCheck.check(topologyGenerator.protobufInternalTopics(), () -> createConsumer(streamsConfig));
+        } catch (RuntimeException e) {
+            topologyGenerator.close();
+            throw e;
+        }
         final var topologyDesc = topology.describe();
-        final var ksmlTagEnricher = KsmlTagEnricher.from(topologyDesc);
+        final var ksmlTagEnricher = KsmlTagEnricher.from(topologyDesc, topologyGenerator.processorNodeLabels());
+        ExecutionContext.INSTANCE.internalTopicNames().set(resolvedInternalTopicNames(topologyDesc, applicationId, config.kafkaConfig));
 
-//        streamsProps.put(StreamsConfig.METRIC_REPORTER_CLASSES_CONFIG,
-//                "io.axual.ksml.metric.KsmlMetricsReporter," +
-//                        "org.apache.kafka.common.metrics.JmxReporter");
         streamsProps.put(KsmlMetricsReporter.ENRICHER_INSTANCE_CONFIG, ksmlTagEnricher);
 
         kafkaStreams = kafkaStreamsFactory.apply(streamsConfig, streamsBuilder);
@@ -124,29 +218,187 @@ public class KafkaStreamsRunner implements Runner {
     }
 
     /**
-     * Package-private constructor specifically for testing.
-     * Creates a KafkaStreamsRunner with a dummy topology and the provided tag enricher.
+     * Stops the start when Kafka Streams made a store with its own changelog for a table without a {@code store}.
+     * The generated store name moves when a table is added, and then the table silently starts empty.
      *
-     * @param config              The configuration for the Kafka Streams application
-     * @param kafkaStreamsFactory Factory function for creating KafkaStreams instances
-     * @param tagEnricher         The tag enricher to use for metrics
+     * @param stores the stores, see {@link TopologyGenerator#generatedTableStores()}
      */
-    KafkaStreamsRunner(Config config, BiFunction<Topology, Properties, StoatFlow> kafkaStreamsFactory, KsmlTagEnricher tagEnricher) {
-        log.info("Constructing Kafka Backend (test mode)");
+    static void checkGeneratedTableStores(List<GeneratedTableStore> stores) {
+        if (stores.isEmpty()) return;
+        final var topics = stores.stream().map(GeneratedTableStore::topic).distinct().sorted().toList();
+        final var names = stores.stream().map(GeneratedTableStore::store).distinct().sorted().toList();
+        throw new TopologyException("The tables on topics " + topics + " need a store for a join or groupBy. "
+                + "With topology.optimization: none, Kafka Streams gives them a store with a generated name " + names
+                + " and its own changelog, and this name can change. Add store: {type: keyValue} to each of these tables.");
+    }
 
-        final var streamsProps = getStreamsConfig(config.kafkaConfig, config.storageDirectory, config.appServer);
+    /**
+     * Checks that every internal topic name fits in a Kafka topic name, with the prefix that the Axual topic pattern
+     * adds. Kafka Streams checks the names without the prefix, and only when it sets up the topics; the
+     * broker rejects a name that is too long with the prefix, without pointing to the step.
+     *
+     * @param topics      the internal topics of the topology, see {@link TopologyGenerator#internalTopics()}
+     * @param kafkaConfig the Kafka configuration, with the topic pattern if there is one
+     */
+    static void checkInternalTopicNames(Collection<InternalTopics.Topic> topics, Map<String, String> kafkaConfig) {
+        final var resolver = topicResolver(kafkaConfig);
+        final var tooLong = new ArrayList<String>();
+        for (final var topic : topics) {
+            final var resolved = resolver.resolve(topic.name());
+            if (resolved.length() > MAX_TOPIC_NAME_LENGTH) {
+                tooLong.add(resolved + " (" + resolved.length() + " characters) of " + topic.origin());
+            }
+        }
+        if (!tooLong.isEmpty()) {
+            throw new TopologyException("Internal topic names may have at most " + MAX_TOPIC_NAME_LENGTH + " characters."
+                    + " Set a shorter name: on the step, or a shorter store name: " + String.join(", ", tooLong));
+        }
+    }
 
-//        streamsProps.put(StreamsConfig.METRIC_REPORTER_CLASSES_CONFIG,
-//                "io.axual.ksml.metric.KsmlMetricsReporter," +
-//                        "org.apache.kafka.common.metrics.JmxReporter");
-        streamsProps.put(KsmlMetricsReporter.ENRICHER_INSTANCE_CONFIG, tagEnricher);
+    /**
+     * Gives the names that Kafka Streams passes to the serdes of internal topics and state stores, resolved with the
+     * Axual topic pattern as the serdes see them. Serdes use this list to call no schema registry for these topics.
+     *
+     * @param description   the description of the built topology
+     * @param applicationId the application id
+     * @param kafkaConfig   the Kafka configuration, with the topic pattern if there is one
+     * @return the resolved names
+     */
+    static Set<String> resolvedInternalTopicNames(TopologyDescription description, String applicationId, Map<String, String> kafkaConfig) {
+        final var resolver = topicResolver(kafkaConfig);
+        final var result = new TreeSet<String>();
+        InternalTopics.serdeNamesOf(description, applicationId).forEach(name -> result.add(resolver.resolve(name)));
+        return result;
+    }
 
-        // Create a dummy topology for testing
-        Topology dummyTopology = new Topology();
+    private static TopicResolver topicResolver(Map<String, String> kafkaConfig) {
+        final var resolvingConfig = new HashMap<String, Object>(kafkaConfig != null ? kafkaConfig : Map.of());
+        ResolvingClientConfig.replaceDeprecatedConfigKeys(resolvingConfig);
+        return new ResolvingClientConfig(resolvingConfig).topicResolver();
+    }
 
-        kafkaStreams = kafkaStreamsFactory.apply(dummyTopology, mapToProperties(streamsProps));
-        kafkaStreams.setStateListener((StateListener)this::logStreamsStateChange);
-        kafkaStreams.setUncaughtExceptionHandler(ExecutionContext.INSTANCE.errorHandling()::uncaughtException);
+    /**
+     * Checks the state that KSML 1.x left, local and in changelog topics, before Kafka Streams opens it. Stops when the
+     * state would be lost, and clears window store state that this version can't read, so Kafka Streams restores it
+     * from the changelog. This happens once per application state directory. On every start it also warns about the
+     * internal topics of the application that no step uses.
+     *
+     * @param streamsConfig         the validated Kafka Streams configuration, with the state directory
+     * @param applicationId         the application id, which names the state directory of the application
+     * @param stores                the stores to check, see {@link TopologyGenerator#upgradeCheckedStores()}
+     * @param pythonStores          the stores built for Python functions
+     * @param sharedJoinStores      the shared stores of stream-stream left and outer joins
+     * @param topology              the names of the topology, see {@link TopologyGenerator#upgradeTopologyNames()}
+     * @param allowUnusedKsml1State whether to start without the KSML 1.x state that no store of the topology uses
+     * @param topics                lists the topics of the cluster, when the topology has stores or internal topics
+     */
+    @SuppressWarnings("java:S107") // The lists of the topology generator, and the settings of the check
+    static void checkKsml1StoreState(StreamsConfig streamsConfig, String applicationId,
+                                     Collection<? extends StateStoreDefinition> stores,
+                                     Collection<? extends StateStoreDefinition> pythonStores,
+                                     Collection<SharedJoinStore> sharedJoinStores,
+                                     StoreUpgrade.TopologyNames topology,
+                                     boolean allowUnusedKsml1State,
+                                     Supplier<Collection<String>> topics) {
+        final var settings = new StoreUpgrade.Settings(wipesTasks(streamsConfig), dslStoresInMemory(streamsConfig), allowUnusedKsml1State, topics);
+        StoreUpgrade.prepare(streamsConfig.getStateDir().resolve(applicationId), stores, pythonStores, sharedJoinStores, topology, settings);
+    }
+
+    /**
+     * Lists the topics of the cluster for the KSML 1.x state check, without the prefix of the topic pattern. The check
+     * decides what happens when it can't: the first start stops, a later start warns.
+     *
+     * @param streamsConfig the validated Kafka Streams configuration
+     * @param adminFactory  creates the admin client
+     * @return the names of the topics that the application may describe
+     */
+    static Collection<String> listTopics(StreamsConfig streamsConfig, Function<StreamsConfig, Admin> adminFactory) {
+        try (final var admin = adminFactory.apply(streamsConfig)) {
+            return admin.listTopics().names().get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw listTopicsFailed(e);
+        } catch (java.util.concurrent.ExecutionException | KafkaException e) {
+            throw listTopicsFailed(e);
+        }
+    }
+
+    private static ExecutionException listTopicsFailed(Exception cause) {
+        // The future wraps the error of the admin client
+        final var reason = cause instanceof java.util.concurrent.ExecutionException && cause.getCause() != null ? cause.getCause() : cause;
+        return new ExecutionException("Could not list the topics of the cluster: " + reason.getMessage(), cause);
+    }
+
+    /**
+     * Creates the admin client of the KSML 1.x state check, with the client supplier and the admin configuration that
+     * Kafka Streams uses, so it has the same security settings and topic pattern.
+     *
+     * @param streamsConfig the validated Kafka Streams configuration
+     * @return the admin client
+     */
+    static Admin createAdmin(StreamsConfig streamsConfig) {
+        final var adminConfig = new HashMap<>(KafkaClientConfigResolverKt.resolveAdminConfig(streamsConfig, Map.of()));
+        adminConfig.put(CommonClientConfigs.CLIENT_ID_CONFIG, streamsConfig.getApplicationId() + "-ksml-upgrade-check");
+        return streamsConfig.getKafkaClientSupplier().getAdmin(adminConfig);
+    }
+
+    /**
+     * Creates the byte array consumer of the Protobuf check, like the restore consumer of Kafka Streams: the same
+     * client supplier, settings and topic pattern, and no consumer group.
+     *
+     * @param streamsConfig the validated Kafka Streams configuration
+     * @return the consumer
+     */
+    static Consumer<byte[], byte[]> createConsumer(StreamsConfig streamsConfig) {
+        // The same layers as StoatFlow's restore consumer, whose resolver is not public
+        final var consumerConfig = new HashMap<String, Object>();
+        consumerConfig.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, streamsConfig.getBootstrapServers());
+        consumerConfig.putAll(KafkaClientConfigResolverKt.resolveSecurityConfig(streamsConfig));
+        consumerConfig.putAll(streamsConfig.getConsumerConfig());
+        consumerConfig.putAll(streamsConfig.getRestorationConsumerConfig());
+        consumerConfig.remove(ConsumerConfig.GROUP_ID_CONFIG);
+        consumerConfig.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        consumerConfig.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
+        consumerConfig.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
+        consumerConfig.put(CommonClientConfigs.CLIENT_ID_CONFIG, streamsConfig.getApplicationId() + "-ksml-protobuf-check");
+        return streamsConfig.getKafkaClientSupplier().getRestoreConsumer(consumerConfig);
+    }
+
+    /**
+     * Whether the stores that Kafka Streams chooses the type of, such as the generated stores of steps without
+     * {@code store}, are in-memory. Kafka Streams decides it the same way: {@code dsl.store.suppliers.class}, or the
+     * older {@code default.dsl.store} when only that one is set. A custom supplier class counts as persistent.
+     *
+     * @param streamsConfig the validated Kafka Streams configuration
+     * @return {@code true} when these stores are in-memory
+     */
+    static boolean dslStoresInMemory(StreamsConfig streamsConfig) {
+        final var suppliers = new TopologyConfig(streamsConfig).resolveDslStoreSuppliers()
+                .orElseGet(streamsConfig::effectiveDslStoreSuppliers);
+        // default.dsl.store resolves to Materialized.StoreType, which also implements DslStoreSuppliers
+        return suppliers instanceof BuiltInDslStoreSuppliers.InMemoryDslStoreSuppliers || suppliers == Materialized.StoreType.IN_MEMORY;
+    }
+
+    /**
+     * Whether Kafka Streams deletes a whole task when a logged store in it has local state but no changelog offset.
+     * It does with exactly-once processing, unless transactional state stores keep uncommitted data out of the stores.
+     *
+     * @param streamsConfig the validated Kafka Streams configuration
+     * @return {@code true} when Kafka Streams wipes such a task
+     */
+    static boolean wipesTasks(StreamsConfig streamsConfig) {
+        return streamsConfig.getProcessingGuarantee() != ProcessingGuarantee.AT_LEAST_ONCE;
+    }
+
+    /**
+     * Whether declared stores are built in the headers-aware format, as {@code dsl.store.format: HEADERS} asks for.
+     *
+     * @param streamsConfig the validated Kafka Streams configuration
+     * @return {@code true} for the headers-aware format
+     */
+    static boolean headersStoreFormat(StreamsConfig streamsConfig) {
+        // The same check that Kafka Streams makes; StreamsConfig already validated the value
+        return streamsConfig.getDslStoreFormat() == DslStoreFormat.HEADERS;
     }
 
     /**
@@ -159,6 +411,8 @@ public class KafkaStreamsRunner implements Runner {
     private void logStreamsStateChange(StoatFlow.State newState, StoatFlow.State oldState) {
         log.info("Pipeline processing state change. Moving from old state '{}' to new state '{}'", oldState, newState);
     }
+
+    private static final String CLEANUP_INTERCEPTOR_CLASS_NAME = AxualHeaderCleaningInterceptor.class.getCanonicalName();
 
     /**
      * Adds the AxualHeaderCleaningInterceptor to the consumer interceptor configuration.
@@ -209,6 +463,37 @@ public class KafkaStreamsRunner implements Runner {
     }
 
     /**
+     * Package-private constructor specifically for testing.
+     * Creates a KafkaStreamsRunner with a dummy topology and the provided tag enricher.
+     *
+     * @param config              The configuration for the Kafka Streams application
+     * @param kafkaStreamsFactory Factory function for creating KafkaStreams instances
+     * @param tagEnricher         The tag enricher to use for metrics
+     */
+    KafkaStreamsRunner(Config config, BiFunction<Topology, Properties, StoatFlow> kafkaStreamsFactory, KsmlTagEnricher tagEnricher) {
+        this(config, kafkaStreamsFactory, tagEnricher, null);
+    }
+
+    /** Like the test constructor above, with a topology generator that the runner closes after Kafka Streams. */
+    KafkaStreamsRunner(Config config, BiFunction<Topology, Properties, StoatFlow> kafkaStreamsFactory, KsmlTagEnricher tagEnricher, TopologyGenerator topologyGenerator) {
+        log.info("Constructing Kafka Backend (test mode)");
+        this.topologyGenerator = topologyGenerator;
+
+        final var streamsProps = getStreamsConfig(config.kafkaConfig, config.storageDirectory, config.appServer);
+        streamsApplicationId = (String) streamsProps.get(StreamsConfig.APPLICATION_ID_CONFIG);
+        streamsClientId = clientId(streamsProps);
+
+        streamsProps.put(KsmlMetricsReporter.ENRICHER_INSTANCE_CONFIG, tagEnricher);
+
+        // Create a dummy topology for testing
+        Topology dummyTopology = new Topology();
+
+        kafkaStreams = kafkaStreamsFactory.apply(dummyTopology, mapToProperties(streamsProps));
+        kafkaStreams.setStateListener((StateListener) this::logStreamsStateChange);
+        kafkaStreams.setUncaughtExceptionHandler(ExecutionContext.INSTANCE.errorHandling()::uncaughtException);
+    }
+
+    /**
      * Creates a configuration map for Kafka Streams with appropriate settings.
      * This method is package-private for testability.
      *
@@ -216,9 +501,9 @@ public class KafkaStreamsRunner implements Runner {
      * <ul>
      *     <li>Copies the initial configuration if provided</li>
      *     <li>Sets default values for optimization if not explicitly configured</li>
-     *     <li>Sets exception handlers for production and deserialization errors</li>
+     *     <li>Sets exception handlers for deserialization, processing and production errors</li>
      *     <li>Adds cleanup interceptors to all consumer configurations</li>
-     *     <li>Sets the state directory for Kafka Streams</li>
+     *     <li>Sets the state directory for Kafka Streams, and warns when the Kafka config sets another one</li>
      *     <li>Configures the application server if enabled</li>
      * </ul>
      *
@@ -230,11 +515,17 @@ public class KafkaStreamsRunner implements Runner {
     Map<String, Object> getStreamsConfig(Map<String, String> initialConfigs, String storageDirectory, ApplicationServerConfig appServer) {
         final Map<String, Object> result = initialConfigs != null ? new HashMap<>(initialConfigs) : new HashMap<>();
         // Set default value if not explicitly configured
-//        result.putIfAbsent(StreamsConfig.TOPOLOGY_OPTIMIZATION_CONFIG, StreamsConfig.OPTIMIZE);
 
-        // Explicit configs can overwrite those from the map
-        result.put(StreamsConfig.PRODUCTION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class);
-        result.put(StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG, ExecutionErrorHandler.class);
+        // KSML handles these errors as set in ksml.errorHandling, so these values replace any in the kafka config
+        for (final var handlerConfig : List.of(StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG,
+                StreamsConfig.PROCESSING_EXCEPTION_HANDLER_CLASS_CONFIG,
+                StreamsConfig.PRODUCTION_EXCEPTION_HANDLER_CLASS_CONFIG)) {
+            final var configured = result.put(handlerConfig, ExecutionErrorHandler.class);
+            if (configured != null && !configured.equals(ExecutionErrorHandler.class) && !configured.equals(ExecutionErrorHandler.class.getName())) {
+                log.warn("Ignoring {} '{}' in the kafka config: KSML handles these errors as set in ksml.errorHandling",
+                        handlerConfig, configured);
+            }
+        }
 
         // Make sure that all consumers have an interceptor configuration
         addCleanupInterceptor(StreamsConfig.CONSUMER_PREFIX, result, true);
@@ -242,6 +533,12 @@ public class KafkaStreamsRunner implements Runner {
         addCleanupInterceptor(StreamsConfig.RESTORE_CONSUMER_PREFIX, result, false);
         addCleanupInterceptor(StreamsConfig.GLOBAL_CONSUMER_PREFIX, result, false);
 
+        // ksml.storageDirectory wins over a state.dir in the Kafka config, so say so instead of ignoring it silently
+        final var configuredStateDir = result.get(StreamsConfig.STATE_DIR_CONFIG);
+        if (configuredStateDir != null && !configuredStateDir.equals(storageDirectory)) {
+            log.warn("Ignoring {} '{}' in the kafka config: Kafka Streams state is kept in ksml.storageDirectory '{}'",
+                    StreamsConfig.STATE_DIR_CONFIG, configuredStateDir, storageDirectory);
+        }
         result.put(StreamsConfig.STATE_DIR_CONFIG, storageDirectory);
         if (appServer != null && appServer.enabled()) {
             result.put(StreamsConfig.APPLICATION_SERVER_CONFIG, appServer.getApplicationServer());
@@ -260,6 +557,22 @@ public class KafkaStreamsRunner implements Runner {
         final var result = new Properties();
         result.putAll(configs);
         return result;
+    }
+
+    /** The namespace and pipeline of the processor nodes of the topology, for the labels of their metrics. */
+    public ProcessorNodeLabels processorNodeLabels() {
+        return topologyGenerator != null ? topologyGenerator.processorNodeLabels() : ProcessorNodeLabels.EMPTY;
+    }
+
+    /** The labels that the Prometheus export adds to the metrics of Kafka Streams. */
+    public StreamsMetricLabels metricLabels() {
+        return new StreamsMetricLabels(streamsApplicationId, streamsClientId, processorNodeLabels());
+    }
+
+    // The client.id, or null when it is not set, so Kafka Streams names its clients after the application.id
+    public static String clientId(Map<String, ?> streamsProps) {
+        final var clientId = (String) streamsProps.get(CommonClientConfigs.CLIENT_ID_CONFIG);
+        return clientId != null && !clientId.isEmpty() ? clientId : null;
     }
 
     /**
@@ -287,13 +600,16 @@ public class KafkaStreamsRunner implements Runner {
      *     <li>Starts the Kafka Streams application</li>
      *     <li>Waits for a short period to allow asynchronous startup</li>
      *     <li>Continuously monitors the application state</li>
-     *     <li>Closes the application when stopped</li>
+     *     <li>Closes the application when stopped or failed, waiting at most {@link #CLOSE_TIMEOUT}</li>
+     *     <li>Then closes the Python contexts of the topology, when Kafka Streams closed in time</li>
      *     <li>Throws an exception if the application fails</li>
      * </ul>
      */
     @Override
     public void run() {
         log.info("Starting Kafka Streams backend");
+        // Checked before close(), so the result does not depend on the state after close()
+        var failed = false;
         try {
             kafkaStreams.start();
             // Allow Kafka Streams to start up asynchronously
@@ -304,15 +620,34 @@ public class KafkaStreamsRunner implements Runner {
                 Utils.sleep(pollingSleepMs);
             }
         } finally {
+            failed = getState() == State.FAILED;
             if (isRunning()) {
                 log.info("Stopping Kafka Streams");
-                kafkaStreams.close();
+            } else if (failed) {
+                log.info("Kafka Streams failed, closing it");
             } else {
                 log.info("Kafka Streams has stopped");
             }
+            // Always close, also in ERROR: a failed client still holds resources and threads
+            if (kafkaStreams.close(CloseOptions.timeout(CLOSE_TIMEOUT))) {
+                closeTopologyGenerator();
+            } else {
+                // Stream threads may still run Python functions, and a Python context in use can't be closed
+                log.warn("Kafka Streams did not close within {}, so its Python contexts stay open until the process exits", CLOSE_TIMEOUT);
+            }
         }
-        if (getState() == State.FAILED) {
+        if (failed) {
             throw new RunnerException("Kafka Streams is in a failed state");
+        }
+    }
+
+    // Frees the Python contexts of the topology. A failure here must not hide the result of the run
+    private void closeTopologyGenerator() {
+        if (topologyGenerator == null) return;
+        try {
+            topologyGenerator.close();
+        } catch (RuntimeException e) {
+            log.warn("Could not close the Python contexts of the topology", e);
         }
     }
 
@@ -337,40 +672,8 @@ public class KafkaStreamsRunner implements Runner {
         stopRunning.set(true);
     }
 
-    /**
-     * Configuration record for the KafkaStreamsRunner.
-     *
-     * @param definitions         Map of topology definitions to be used in the Kafka Streams application
-     * @param storageDirectory    Directory where Kafka Streams will store its state
-     * @param appServer           Configuration for the application server (used for interactive queries)
-     * @param kafkaConfig         Kafka configuration properties
-     * @param pythonContextConfig Configuration for the Python execution context
-     */
-    @Builder
-    public record Config(
-            Map<String, TopologyDefinition> definitions,
-            String storageDirectory,
-            ApplicationServerConfig appServer,
-            Map<String, String> kafkaConfig,
-            PythonContextConfig pythonContextConfig) {
-        public Config(
-                final Map<String, TopologyDefinition> definitions,
-                final String storageDirectory,
-                final ApplicationServerConfig appServer,
-                final Map<String, String> kafkaConfig,
-                final PythonContextConfig pythonContextConfig) {
-            this.definitions = definitions;
-            this.storageDirectory = storageDirectory;
-            this.appServer = appServer;
-
-            var processedKafkaConfig = new HashMap<>(kafkaConfig);
-            // Check if a resolving client is required
-            if (ResolvingClientConfig.configRequiresResolving(processedKafkaConfig)) {
-                log.info("Using resolving Kafka clients");
-                processedKafkaConfig.put(StreamsConfig.DEFAULT_CLIENT_SUPPLIER_CONFIG, KSMLClientSupplier.class.getCanonicalName());
-            }
-            this.kafkaConfig = processedKafkaConfig;
-            this.pythonContextConfig = pythonContextConfig;
-        }
+    @Override
+    public void close() {
+        // Nothing to do
     }
 }

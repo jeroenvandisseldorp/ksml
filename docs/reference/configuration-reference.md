@@ -112,6 +112,10 @@ ksml:
   createStorageDirectory: true
 ```
 
+`storageDirectory` is the Kafka Streams `state.dir`. Persistent state stores keep their RocksDB state there, so in a
+container put it on a volume that is kept between restarts. Otherwise the stores are restored from their changelog
+topics after every restart.
+
 !!! note
     `schemaDirectory` is mainly intended for scenarios where your pipeline uses schemas but no schema
     server is present. In production using a schema server is preferred.
@@ -187,6 +191,46 @@ ksml:
       handler: continueOnFail
 ```
 
+#### Errors in functions and operations
+
+The `process` handler decides what happens when a Python function or an operation in a pipeline fails, for example when a `mapper` divides by zero. This includes errors in a `punctuator`. It does not apply to producers (`producers:`).
+
+| Handler          | A function or operation that fails                                                                                                    |
+|------------------|---------------------------------------------------------------------------------------------------------------------------------------|
+| `stopOnFail`     | KSML logs the error and stops.                                                                                                        |
+| `continueOnFail` | KSML logs the error, skips the record and goes on with the next one. When the punctuator code itself fails, KSML skips the rest of that run. |
+
+With `continueOnFail`, KSML still stops when the error comes from the schema registry or the network, or when KSML could not write a record and the `produce` handler chose to stop. The record itself may be fine in that case, so KSML does not skip it, and processes it again after a restart.
+
+KSML does not undo what happened before the error. Records that earlier steps or the punctuator already sent on stay sent, and store updates stay.
+
+The log line names the topic, partition, offset and the processor. It shows the key and the value only when `logPayload` is `true`. For an error in a punctuator there is no record, so the topic is `<null>`, and the key and the value are `<no record>`.
+
+#### Records that KSML can not write
+
+The `produce` handler also decides what happens to a record that KSML can not serialize, in a pipeline (`to`, `toTopicNameExtractor`) and in a producer (`producers:`). This happens, for example, when a value does not match the Avro schema of the topic.
+
+| Handler          | A record that can not be serialized                                                                                                                                 |
+|------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `stopOnFail`     | KSML logs the error and stops.                                                                                                                                      |
+| `continueOnFail` | KSML logs the error, skips the record and goes on with the next one. In a producer, a skipped record counts for `count`.                                           |
+| `retryOnFail`    | KSML logs the error and stops, like `stopOnFail`. A retry would give the same error. In a pipeline, `retryOnFail` still retries a record that the broker did not accept for a temporary reason. |
+
+With `continueOnFail`, KSML still stops when the error comes from the schema registry or the network, for example when the registry can not be reached or refuses the login. The record itself is fine in that case, so KSML does not skip it, and writes it after a restart.
+
+The log line names the topic and the reason. It shows the key and the value only when `logPayload` is `true`.
+
+### Stopping KSML
+
+When an error stops processing, KSML closes Kafka Streams and exits with code 1, so Docker or Kubernetes can restart it. This happens with the `stopOnFail` handler, with `retryOnFail` for a record that can not be serialized, and with errors KSML cannot handle, for example when a producer can not send a record. Errors handled with `continueOnFail` do not stop KSML.
+
+On SIGTERM (for example `docker stop` or a Kubernetes pod stop), KSML commits the offsets of processed records and closes Kafka Streams before it exits. This can take up to 25 seconds, so give the container enough time:
+
+* Kubernetes: the default `terminationGracePeriodSeconds` of 30 seconds is enough.
+* Docker: use `docker stop --time` or `stop_grace_period` in Docker Compose to wait longer than the default 10 seconds.
+
+If KSML is killed before Kafka Streams is closed, the last records are processed again after a restart.
+
 ### Feature Enablement
 
 Control which KSML features are enabled:
@@ -202,6 +246,19 @@ ksml:
   enablePipelines: true
 ```
 
+### Upgrading from KSML 1.x
+
+On the first start, KSML stops when KSML 1.x left state of a store that no step uses any more, in the local `storageDirectory` or in a changelog topic. To find the changelog topics, it lists the topics of the cluster. On every start it also warns about the internal topics of the application that no step uses. See [Stores and internal topics without a name get new names](../migration-to-2.0.0.md#stores-and-internal-topics-without-a-name-get-new-names).
+
+| Property                | Type    | Default | Description                                                                                                                                            |
+|-------------------------|---------|---------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `allowUnusedKsml1State` | Boolean | false   | Start without the KSML 1.x state of stores that no step uses any more. KSML then only warns about their changelog topics. That state is lost to the application. |
+
+```yaml
+ksml:
+  allowUnusedKsml1State: true
+```
+
 ### Python Context Configuration
 
 Control Python execution security and permissions:
@@ -210,7 +267,7 @@ Control Python execution security and permissions:
 |-------------------------------|---------|---------|---------------------------------------------------|
 | `allowHostFileAccess`         | Boolean | false   | Allow Python code to access host file system      |
 | `allowHostSocketAccess`       | Boolean | false   | Allow Python code to open network sockets         |
-| `allowNativeAccess`           | Boolean | false   | Allow Graal native access / JNI                   |
+| `allowNativeAccess`           | Boolean | false   | Allow Graal native access / JNI. Only one Python context can load C extension modules, see below. |
 | `allowCreateProcess`          | Boolean | false   | Allow Python code to execute external processes   |
 | `allowCreateThread`           | Boolean | false   | Allow Python code to create new Java threads      |
 | `inheritEnvironmentVariables` | Boolean | false   | Inherit JVM process environment in Python context |
@@ -227,6 +284,8 @@ ksml:
     inheritEnvironmentVariables: false
     modulePath: /ksml
 ```
+
+KSML runs Python 3.13 (GraalPy 25.6). With `allowNativeAccess: true`, Python code can load C extension modules, such as `ctypes`, `sqlite3` and `termios` (which `getpass`, `tty` and `pty` load). Only one Python context per KSML process can do this. KSML creates one context for the pipelines of a definition file and one for its producers, and both load all functions of the file. A second context that imports such a module gets a `SystemError`. In `globalCode`, this stops KSML at startup. Which context is first does not follow the order in the runner config.
 
 ### Schema Registry Configuration
 
@@ -259,21 +318,26 @@ ksml:
         schema.registry.ssl.protocol: TLSv1.3
         schema.registry.ssl.keystore.location: /path/to/keystore.jks
         schema.registry.ssl.keystore.type: JKS
-        schema.registry.ssl.keystore.password: "${KEYSTORE_PASSWORD}"
+        schema.registry.ssl.keystore.password: "${env:KEYSTORE_PASSWORD}"
         schema.registry.ssl.truststore.location: /path/to/truststore.jks
         schema.registry.ssl.truststore.type: JKS
-        schema.registry.ssl.truststore.password: "${TRUSTSTORE_PASSWORD}"
+        schema.registry.ssl.truststore.password: "${env:TRUSTSTORE_PASSWORD}"
 
     apicurio_secure:
       config:
         apicurio.registry.url: "https://apicurio:8080/apis/registry/v3"
-        apicurio.registry.request.ssl.keystore.location: /path/to/keystore.jks
-        apicurio.registry.request.ssl.keystore.type: JKS
-        apicurio.registry.request.ssl.keystore.password: "${KEYSTORE_PASSWORD}"
-        apicurio.registry.request.ssl.truststore.location: /path/to/truststore.jks
-        apicurio.registry.request.ssl.truststore.type: JKS
-        apicurio.registry.request.ssl.truststore.password: "${TRUSTSTORE_PASSWORD}"
+        apicurio.registry.tls.keystore.location: /path/to/keystore.jks
+        apicurio.registry.tls.keystore.type: JKS
+        apicurio.registry.tls.keystore.password: password
+        apicurio.registry.tls.truststore.location: /path/to/truststore.jks
+        apicurio.registry.tls.truststore.type: JKS
+        apicurio.registry.tls.truststore.password: password
 ```
+
+The `${env:...}` values need the config provider in the `kafka` section, see
+[Environment Variables in the Kafka Configuration](#environment-variables-in-the-kafka-configuration). They work in
+Confluent registry settings, because KSML passes the `kafka` section to the Confluent serializer. Apicurio settings
+do not support them.
 
 ### Notation Configuration
 
@@ -284,6 +348,12 @@ Configure data format serializers and deserializers. Each notation entry defines
 | `type`           | String | Yes      | Serializer implementation type           |
 | `schemaRegistry` | String | No       | Schema registry to use (if applicable)   |
 | `config`         | Object | No       | Additional properties for the serializer |
+| `wireFormat`     | String | No       | Only for `apicurio_protobuf`: the format of the records, `apicurio` (default) or `confluent`. This version accepts only `apicurio` |
+| `extraFields`    | String | No       | Only for Protobuf: what to do with a field that the message does not have, `fail` (default) or `drop`. This version accepts only `fail` |
+| `writerSchemaCheck` | String | No    | Only for Protobuf: what to do when a record was written with another schema than the one of the stream, `fail` (default) or `warn`. This version accepts only `fail`, and the check itself is not built yet |
+
+A value of the last three properties that this version does not accept stops KSML at startup. See
+[Protobuf parts that are not in this version yet](../migration-to-2.0.0.md#protobuf-parts-that-are-not-in-this-version-yet).
 
 ```yaml
 ksml:
@@ -362,7 +432,8 @@ ksml:
 ## Kafka Configuration Section
 
 The `kafka` section contains standard Kafka client configuration properties. All Kafka Streams and Kafka client
-properties are supported.
+properties are supported, except `state.dir`: KSML sets it from `storageDirectory` in the `ksml` section (see
+[Directory Configuration](#directory-configuration)), and logs a warning when the `kafka` section sets another value.
 
 ### Essential Properties
 
@@ -382,6 +453,7 @@ properties are supported.
 | `security.protocol` | String | PLAINTEXT | Security protocol (PLAINTEXT, SSL, SASL_*)   |
 | `auto.offset.reset` | String | latest    | Offset reset policy (earliest, latest, none) |
 | `acks`              | String | 1         | Producer acknowledgment mode                 |
+| `dsl.store.format`  | String | DEFAULT   | `HEADERS` builds the declared stores that support it as headers-aware stores (persistent; for key-value and window stores also timestamped and not versioned). See [Store Format](state-store-reference.md#store-format) |
 
 ```yaml
 kafka:
@@ -413,12 +485,15 @@ kafka:
   ssl.endpoint.identification.algorithm: ""
   ssl.keystore.type: JKS
   ssl.keystore.location: /path/to/ksml.keystore.jks
-  ssl.keystore.password: "${KEYSTORE_PASSWORD}"
-  ssl.key.password: "${KEY_PASSWORD}"
+  ssl.keystore.password: "${env:KEYSTORE_PASSWORD}"
+  ssl.key.password: "${env:KEY_PASSWORD}"
   ssl.truststore.type: JKS
   ssl.truststore.location: /path/to/ksml.truststore.jks
-  ssl.truststore.password: "${TRUSTSTORE_PASSWORD}"
+  ssl.truststore.password: "${env:TRUSTSTORE_PASSWORD}"
 ```
+
+The `${env:...}` values need the config provider, see
+[Environment Variables in the Kafka Configuration](#environment-variables-in-the-kafka-configuration).
 
 ### SASL Configuration
 
@@ -428,8 +503,11 @@ For SASL authentication:
 kafka:
   security.protocol: SASL_SSL
   sasl.mechanism: PLAIN
-  sasl.jaas.config: "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"${KAFKA_USERNAME}\" password=\"${KAFKA_PASSWORD}\";"
+  sasl.jaas.config: "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"${env:KAFKA_USERNAME}\" password=\"${env:KAFKA_PASSWORD}\";"
 ```
+
+The `${env:...}` values need the config provider, see
+[Environment Variables in the Kafka Configuration](#environment-variables-in-the-kafka-configuration).
 
 ### Axual Platform Configuration
 
@@ -448,22 +526,33 @@ kafka:
   environment: "dev"
 ```
 
-## Environment Variable Substitution
+The topic pattern also applies to the internal topics of Kafka Streams, such as changelog and repartition topics:
+`<tenant>-<instance>-<environment>-<application.id>-<store name>-changelog`. The prefix counts towards the limit of
+249 characters for a topic name. KSML checks every internal topic name with the prefix at startup, and stops with an
+error that names the pipeline, the step and the topic when one is too long. A shorter `name:` on the step, or a
+shorter store name, fixes it. See [Name Length](state-store-reference.md#name-length).
 
-KSML supports environment variable substitution in configuration values using `${VARIABLE_NAME}` syntax:
+## Environment Variables in the Kafka Configuration
+
+KSML does not replace `${NAME}` in the runner configuration. In the `kafka` section, use a Kafka config provider:
 
 ```yaml
 kafka:
-  bootstrap.servers: "${KAFKA_BROKERS}"
-  application.id: "${APP_ID:-default-app-id}"  # With default value
-
-ksml:
-  schemaRegistries:
-    confluent:
-      config:
-        schema.registry.url: "${SCHEMA_REGISTRY_URL}"
-        schema.registry.ssl.keystore.password: "${KEYSTORE_PASSWORD}"
+  config.providers: env
+  config.providers.env.class: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+  bootstrap.servers: "${env:KAFKA_BROKERS}"
 ```
+
+`${env:NAME}` works in every value of the `kafka` section, also in `application.id` and the Axual pattern keys
+(`tenant`, `instance`, `environment` and the `axual.*.pattern` keys), and inside a longer value, such as
+`sasl.jaas.config`.
+
+There is no default value: `${env:NAME:-default}` stops KSML with `Path is not supported for EnvVarConfigProvider`.
+If the variable is not set, the value stays the text `${env:NAME}`. For `bootstrap.servers`, KSML then stops with
+`Invalid url in bootstrap.servers: ${env:KAFKA_BROKERS}`.
+
+The Helm chart already sets the two `config.providers` lines. Do not add them to `ksmlRunnerConfig.kafka`: KSML then
+stops with `Duplicate Object property "config.providers"`.
 
 ## Complete Configuration Example
 
@@ -515,7 +604,7 @@ ksml:
   schemaRegistries:
     confluent:
       config:
-        schema.registry.url: "${SCHEMA_REGISTRY_URL}"
+        schema.registry.url: "${env:SCHEMA_REGISTRY_URL}"
 
   notations:
     avro:
@@ -530,10 +619,12 @@ ksml:
     user_events: user-event-pipeline.yaml
 
 kafka:
-  bootstrap.servers: "${KAFKA_BROKERS}"
-  application.id: "${APP_ID}"
-  group.instance.id: "${INSTANCE_ID}"
-  security.protocol: "${SECURITY_PROTOCOL:-PLAINTEXT}"
+  config.providers: env
+  config.providers.env.class: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+  bootstrap.servers: "${env:KAFKA_BROKERS}"
+  application.id: "my-ksml-app"
+  group.instance.id: "${env:INSTANCE_ID}"
+  security.protocol: PLAINTEXT
   auto.offset.reset: earliest
   acks: all
 ```
@@ -542,7 +633,8 @@ kafka:
 
 ### Configuration Management
 
-- Use environment variables for environment-specific values (URLs, passwords, IDs)
+- Use environment variables for environment-specific values (URLs, passwords), see
+  [Environment Variables in the Kafka Configuration](#environment-variables-in-the-kafka-configuration)
 - Keep sensitive information out of configuration files
 - Use different configuration files for different environments (dev, staging, prod)
 - Version control your configuration files (excluding secrets)

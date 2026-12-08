@@ -21,6 +21,8 @@ package io.axual.ksml.operation;
  */
 
 import io.axual.ksml.data.compare.Assignable;
+import io.axual.ksml.data.exception.BaseException;
+import io.axual.ksml.data.exception.DataException;
 import io.axual.ksml.data.mapper.DataObjectFlattener;
 import io.axual.ksml.data.object.DataInteger;
 import io.axual.ksml.data.object.DataObject;
@@ -40,6 +42,7 @@ import io.axual.ksml.definition.WindowStateStoreDefinition;
 import io.axual.ksml.dsl.KSMLDSL;
 import io.axual.ksml.exception.ExecutionException;
 import io.axual.ksml.exception.TopologyException;
+import io.axual.ksml.execution.ExecutionContext;
 import io.axual.ksml.generator.StreamDataType;
 import io.axual.ksml.generator.TopologyBuildContext;
 import io.axual.ksml.generator.TopologyResources;
@@ -55,6 +58,7 @@ import io.axual.ksml.user.UserValueJoiner;
 import io.stoatflow.core.state.KeyValueStore;
 import io.stoatflow.core.state.SessionStore;
 import io.stoatflow.core.state.WindowStore;
+import io.axual.ksml.util.KafkaNames;
 import io.stoatflow.core.topology.Grouped;
 import io.stoatflow.core.topology.JoinWindows;
 import io.stoatflow.core.topology.Joined;
@@ -79,6 +83,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 import static io.axual.ksml.definition.DefinitionConstants.HEADERS_TYPE;
 
@@ -87,35 +92,31 @@ public abstract class BaseOperation implements StreamOperation {
     private static final String ERROR_IN_TOPOLOGY = "Error in topology";
     private static final String PARTITIONER_NAME = "Partitioner";
 
-    private static class NameValidator {
-        // Satisfy compiler with dummy constructor
-        private NameValidator() {
-        }
-
-        // Define a static method that calls the protected validate method in Named
-        public static String validateNameAndReturnError(String name) {
-            try {
-                if (name != null) Named.as(name);
-                return null;
-            } catch (Exception e) {
-                return e.getMessage();
-            }
-        }
-    }
-
     private static final DataObjectFlattener DATA_OBJECT_FLATTENER = new DataObjectFlattener();
     protected final String name;
+    // The name as written in the definition, or null when it was generated
+    private final String definedName;
     protected final MetricTags tags;
 
     protected BaseOperation(OperationConfig config) {
-        var error = NameValidator.validateNameAndReturnError(config.name());
+        // The name is also the name of the processor, and of the stores and internal topics that are named after it
+        final var error = KafkaNames.validationError(config.name());
         if (error != null) {
-            log.warn("Ignoring name with error '" + config.name() + "': " + error);
-            name = null;
-        } else {
-            name = config.name();
+            throw new TopologyException("Operation name \"" + config.name() + "\" is not valid: " + error + (error.endsWith(".") ? "" : ".") + " Change the pipeline name, or set a valid name: on the step");
         }
+        name = config.name();
+        definedName = config.definedName();
         tags = config.tags().append("operation-name", name);
+    }
+
+    /** The name as written in the definition, or null when the definition gives none. */
+    public String definedName() {
+        return definedName;
+    }
+
+    /** The name for error messages: the name as written in the definition, or else the generated name. */
+    public String stepName() {
+        return definedName != null ? definedName : name;
     }
 
     @Override
@@ -181,6 +182,19 @@ public abstract class BaseOperation implements StreamOperation {
         result[0] = element;
         System.arraycopy(elements, 0, result, 1, elements.length);
         return result;
+    }
+
+    /**
+     * The definitions of the given state stores, looked up now, so that the processors do not keep the whole build
+     * context in memory while the application runs.
+     */
+    protected static Function<String, StateStoreDefinition> storeDefinitions(TopologyBuildContext context, String[] storeNames) {
+        final var definitions = new HashMap<String, StateStoreDefinition>();
+        for (final var storeName : storeNames) {
+            final var definition = context.stateStore(storeName);
+            if (definition != null) definitions.put(storeName, definition);
+        }
+        return definitions::get;
     }
 
     private UserType[] toUserTypes(StreamDataType[] streamDataTypes) {
@@ -418,10 +432,22 @@ public abstract class BaseOperation implements StreamOperation {
     }
 
     protected Produced<Object, Object> producedOf(StreamDataType k, StreamDataType v, StreamPartitioner<Object, Object> partitioner) {
+        checkWrite(k);
+        checkWrite(v);
         var produced = Produced.with(k.serde(), v.serde());
         if (partitioner != null) produced = produced.withStreamPartitioner(partitioner);
         if (name != null) produced = produced.withName(name);
         return produced;
+    }
+
+    private void checkWrite(StreamDataType type) {
+        final var notation = ExecutionContext.INSTANCE.notationLibrary().getIfExists(type.userType().notation());
+        if (notation == null) return;
+        try {
+            notation.checkWrite(type.userType().dataType(), type.isKey());
+        } catch (DataException e) {
+            throw topologyError(BaseException.reasonOf(e));
+        }
     }
 
     protected <V> Materialized<Object, V, KeyValueStore<Bytes, byte[]>> materializedOf(TopologyBuildContext context, KeyValueStateStoreDefinition store) {
@@ -445,8 +471,8 @@ public abstract class BaseOperation implements StreamOperation {
         return null;
     }
 
+    // Always given, so that Kafka Streams names the repartition topic after the operation and doesn't generate its name
     protected Repartitioned<Object, Object> repartitionedOf(StreamDataType k, StreamDataType v, Integer numberOfPartitions, StreamPartitioner<Object, Object> partitioner) {
-        if (partitioner == null && numberOfPartitions == null) return null;
         var repartitioned = Repartitioned.with(k.serde(), v.serde());
         if (partitioner != null) repartitioned = repartitioned.withStreamPartitioner(partitioner);
         if (name != null) repartitioned = repartitioned.withName(name);
@@ -464,18 +490,55 @@ public abstract class BaseOperation implements StreamOperation {
         return Joined.with(k.serde(), v.serde(), vo.serde()).withGracePeriod(gracePeriod);
     }
 
-    protected StreamJoined<Object, Object, Object> streamJoinedOf(WindowStateStoreDefinition thisStore, WindowStateStoreDefinition otherStore, StreamDataType k, StreamDataType v, StreamDataType vo, JoinWindows joinWindows) {
-        var result = StreamJoined.with(k.serde(), v.serde(), vo.serde()).withLoggingDisabled();
+    /**
+     * @param hasSharedStore whether the join has a shared store for records without a match: {@code true} for a left
+     *                       or outer join, {@code false} for an inner join
+     */
+    protected StreamJoined<Object, Object, Object> streamJoinedOf(TopologyBuildContext context, WindowStateStoreDefinition thisStore, WindowStateStoreDefinition otherStore, KStreamWrapper thisStream, KStreamWrapper otherStream, JoinWindows joinWindows, boolean hasSharedStore) {
+        var result = StreamJoined.with(thisStream.keyType().serde(), thisStream.valueType().serde(), otherStream.valueType().serde());
         if (name != null) result = result.withName(name);
+        result = streamJoinedLogging(thisStore, otherStore, hasSharedStore) ? result.withLoggingEnabled(new HashMap<>()) : result.withLoggingDisabled();
         if (thisStore != null) {
             if (thisStore.name() != null) result = result.withStoreName(thisStore.name());
-            if (thisStore.logging()) result = result.withLoggingEnabled(new HashMap<>());
-            result = result.withThisStoreSupplier(StoreUtil.validatedWindowStore(thisStore, joinWindows));
+            result = result.withThisStoreSupplier(StoreUtil.validatedWindowStore(thisStore, joinWindows, context.headersStoreFormat()));
         }
         if (otherStore != null) {
-            result = result.withOtherStoreSupplier(StoreUtil.validatedWindowStore(otherStore, joinWindows));
+            result = result.withOtherStoreSupplier(StoreUtil.validatedWindowStore(otherStore, joinWindows, context.headersStoreFormat()));
         }
         return result;
+    }
+
+    /**
+     * Kafka Streams always logs join stores built from given suppliers, and applies the {@link StreamJoined} logging
+     * only to the shared store of a left or outer join. That store is logged unless both join stores turn logging off.
+     */
+    private static boolean streamJoinedLogging(WindowStateStoreDefinition thisStore, WindowStateStoreDefinition otherStore, boolean hasSharedStore) {
+        final var thisOff = loggingDisabled(thisStore);
+        final var otherOff = loggingDisabled(otherStore);
+        if (hasSharedStore && thisOff && otherOff) {
+            // What the state store reference says to do, so not a warning
+            log.info("Join stores '{}' and '{}' set 'logging: false': the shared store of the join has no changelog topic, and Kafka Streams keeps the changelog topics of the join stores",
+                    thisStore.name(), otherStore.name());
+        } else {
+            if (thisOff) warnJoinStoreLoggingWithoutEffect(thisStore, otherStore, hasSharedStore);
+            if (otherOff) warnJoinStoreLoggingWithoutEffect(otherStore, thisStore, hasSharedStore);
+        }
+        return !(thisOff && otherOff);
+    }
+
+    private static boolean loggingDisabled(WindowStateStoreDefinition store) {
+        return store != null && !store.logging();
+    }
+
+    private static void warnJoinStoreLoggingWithoutEffect(WindowStateStoreDefinition store, WindowStateStoreDefinition otherStore, boolean hasSharedStore) {
+        if (hasSharedStore) {
+            final var other = otherStore != null ? "'" + otherStore.name() + "'" : "the other join store";
+            log.warn("Join store '{}' sets 'logging: false', which has no effect unless {} sets it too: Kafka Streams always gives join stores a changelog topic, and only then turns off the one of the shared store (see 'For Stream-Stream Joins' in the state store reference)",
+                    store.name(), other);
+        } else {
+            log.warn("Join store '{}' sets 'logging: false', which has no effect: Kafka Streams always gives join stores a changelog topic (see 'For Stream-Stream Joins' in the state store reference)",
+                    store.name());
+        }
     }
 
     private record WrapPartitioner(StreamPartitioner<Object, Object> partitioner) implements StreamPartitioner<Object, Object> {
@@ -521,14 +584,16 @@ public abstract class BaseOperation implements StreamOperation {
             return new KeyValueStateStoreDefinition(
                     keyValueStore.name(),
                     keyValueStore.persistent(),
-                    keyValueStore.timestamped(),
+                    keyValueStore.declaredTimestamped(),
                     keyValueStore.versioned(),
                     keyValueStore.historyRetention(),
                     keyValueStore.segmentInterval(),
                     storeKeyType,
                     storeValueType,
                     keyValueStore.caching(),
-                    keyValueStore.logging());
+                    keyValueStore.declaredLogging(),
+                    keyValueStore.generatedName(),
+                    keyValueStore.ksml1Name());
         }
         throw new ExecutionException(this + " requires a  state store of type 'keyValue'");
     }
@@ -546,12 +611,14 @@ public abstract class BaseOperation implements StreamOperation {
             return new SessionStateStoreDefinition(
                     sessionStore.name(),
                     sessionStore.persistent(),
-                    sessionStore.timestamped(),
+                    sessionStore.declaredTimestamped(),
                     sessionStore.retention(),
                     storeKeyType,
                     storeValueType,
                     sessionStore.caching(),
-                    sessionStore.logging());
+                    sessionStore.declaredLogging(),
+                    sessionStore.generatedName(),
+                    sessionStore.ksml1Name());
         }
         throw new ExecutionException(this + " requires a  state store of type 'session'");
     }
@@ -569,14 +636,16 @@ public abstract class BaseOperation implements StreamOperation {
             return new WindowStateStoreDefinition(
                     windowStore.name(),
                     windowStore.persistent(),
-                    windowStore.timestamped(),
+                    windowStore.declaredTimestamped(),
                     windowStore.retention(),
                     windowStore.windowSize(),
                     windowStore.retainDuplicates(),
                     storeKeyType,
                     storeValueType,
                     windowStore.caching(),
-                    windowStore.logging());
+                    windowStore.declaredLogging(),
+                    windowStore.generatedName(),
+                    windowStore.ksml1Name());
         }
         throw new ExecutionException(this + " requires a  state store of type 'window'");
     }

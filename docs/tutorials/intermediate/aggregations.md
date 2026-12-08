@@ -110,7 +110,7 @@ store:
   name: my_aggregate_store
   type: keyValue
   caching: true           # Enable caching to reduce downstream updates
-  loggingDisabled: false  # Keep changelog for fault tolerance (default: false)
+  logging: true           # Keep changelog for fault tolerance (default: true)
   persistent: true        # Use RocksDB for persistence (default: true)
 ```
 
@@ -621,7 +621,7 @@ Overlapping, fixed-size windows that advance by a hop interval.
 - type: windowByTime
   windowType: hopping
   duration: 1h    # Window size
-  advance: 15m    # Hop interval
+  advanceBy: 15m  # Hop interval
   grace: 5m
 ```
 
@@ -1052,15 +1052,19 @@ Monitor state store sizes:
 **Solution:** Always use `groupByKey` or `groupBy` before aggregating
 
 ### Null Value Handling
-**Problem:** Null values can cause aggregation failures
+**Problem:** A tombstone (a record with a `null` value) is a delete, not a value
 
-**Solution:** Check for nulls in aggregator functions:
+**Solution:** `aggregate`, `reduce` and `count` skip tombstones, so the `aggregator` is not called for them. An empty
+value (zero bytes) with `valueType: json` (without a schema) is not a tombstone: it still reaches the `aggregator` as
+`None`, so keep a check for it:
 ```yaml
 code: |
   if value is None:
     return aggregatedValue
   # ... rest of logic
 ```
+To act on a delete, handle it before the grouping, for example with a `mapValues`. See
+[Tombstones and `None`](../../reference/function-reference.md#tombstones-and-none).
 
 ### Type Mismatches
 **Problem:** Result type doesn't match expression output

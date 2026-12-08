@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change ksml-test-runner. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: Test definition YAML structure
 A test definition YAML file SHALL be a flat document with no outer wrapper element. The following fields SHALL appear at the file root: `name` (string, optional, falls back to filename without extension), `definition` (path to a KSML pipeline definition, required), `schemaDirectory` (path to schema files, optional), `moduleDirectory` (path to externalized Python modules, optional), `streams` (map of named topic+type declarations, optional but practically required for any non-trivial test), and `tests` (map of test entries keyed by stable identifier, required, must contain at least one entry).
 
@@ -134,6 +136,10 @@ A test definition file SHALL declare named topic-and-type bindings under the opt
 - **WHEN** a stream entry has `valueType: "avro:SensorData"` and `schemaDirectory` resolves a `SensorData.avsc`
 - **THEN** the schema SHALL be loaded and registered in the in-memory mock registry under the subject `<topic>-value`
 
+#### Scenario: Schema registration for Protobuf stream
+- **WHEN** a stream entry has `valueType: "protobuf:SensorReading"` and `schemaDirectory` resolves a `SensorReading.proto`
+- **THEN** the `.proto` and the files it imports SHALL be registered in the in-memory mock registry, the `.proto` under the subject `<topic>-value`
+
 #### Scenario: Default key/value type
 - **WHEN** a stream entry omits `keyType` or `valueType`
 - **THEN** the parser SHALL apply the default `string` for the omitted field
@@ -141,6 +147,29 @@ A test definition file SHALL declare named topic-and-type bindings under the opt
 #### Scenario: Two streams with the same topic rejected
 - **WHEN** the `streams:` map contains two entries with the same `topic:` value
 - **THEN** the parser SHALL reject the file because the mock registry can only register one schema per topic per side, and topic-level type declarations must be unambiguous
+
+### Requirement: Notations block
+A test definition file MAY declare named notations under the optional root-level `notations:` map, as the `notations` section of the runner configuration does. Each map key SHALL match the identifier regex `^[a-zA-Z][a-zA-Z0-9_]*$`, and streams use the key as their notation (e.g., `sensor_protobuf:SensorReading`). Each map value SHALL contain `type`, which is `apicurio_protobuf` or `confluent_protobuf`, and MAY contain the settings `wireFormat`, `extraFields` and `writerSchemaCheck`. The parser SHALL reject a `notations:` value that is not a map, an entry without `type`, an unknown `type`, and an unknown field, with an error that names the notation and lists what is allowed.
+
+#### Scenario: Notation with settings accepted
+- **WHEN** the file has `notations: { sensor_protobuf: { type: confluent_protobuf, extraFields: fail } }`
+- **THEN** the parser SHALL accept it, and a stream MAY use `valueType: "sensor_protobuf:SensorReading"`
+
+#### Scenario: File without notations block
+- **WHEN** the file has no `notations:` field
+- **THEN** the suite SHALL have no notations of its own, and the built-in notations SHALL work as before
+
+#### Scenario: Unknown field rejected
+- **WHEN** a notation entry has a field other than `type`, `wireFormat`, `extraFields` or `writerSchemaCheck`
+- **THEN** the parser SHALL reject the file with an error that names the notation, the field and the allowed fields
+
+#### Scenario: Unknown or missing type rejected
+- **WHEN** a notation entry has no `type`, or a `type` other than `apicurio_protobuf` or `confluent_protobuf`
+- **THEN** the parser SHALL reject the file with an error that names the notation and the allowed types
+
+#### Scenario: Notations block that is not a map
+- **WHEN** `notations:` is a list or a scalar
+- **THEN** the parser SHALL reject the file with an error that says `notations` must be a map
 
 ### Requirement: Type strings parseable without unresolved schemas
 Every `keyType` and `valueType` value in the `streams:` map SHALL parse successfully under KSML's standard type grammar (`UserTypeParser`) with `allowUnresolved=false` — the same configuration KSML uses for stream definitions in pipeline files. Schema-bearing notations (`avro`, `confluent_avro`, `apicurio_avro`, `protobuf` and its vendor variants, `json_schema` and its vendor variants, `csv`) MUST be qualified with a schema name (e.g., `avro:SensorData`). Schemaless notations (`string`, `long`, `int`, `boolean`, `bytes`, `json`, `binary`, `xml`) MAY be used unqualified. Composite types (`list(...)`, `tuple(...)`, `map(...)`, `union(...)`) MAY be used and their inner element types are subject to the same rules.
@@ -206,3 +235,21 @@ The Java implementation of the test-runner SHALL expose every YAML field name of
 - **WHEN** the parser validates a stream key or a test key against the identifier regex
 - **THEN** it SHALL obtain the regex from `KSMLTestDSL.IDENTIFIER_PATTERN` rather than from a constant on `TestDefinitionParser`
 
+### Requirement: Advancing wall-clock time after a produce block
+Each entry in a test's `produce` list SHALL accept an optional `advanceWallClockTime` field with a KSML duration. After producing the block's messages, the runner SHALL advance the wall-clock time of the test's `TopologyTestDriver` by that duration, so that wall-clock punctuations that become due run before the next produce block and before the assertions.
+
+#### Scenario: Wall-clock punctuation in a test
+- **WHEN** the pipeline has a `wallClockTime` punctuator with interval `1m`, and a produce block sends 3 messages and sets `advanceWallClockTime: 1m`
+- **THEN** the punctuator SHALL run once after the 3 messages are processed, and records it emits SHALL be visible to the test's assertions
+
+#### Scenario: Interleaved produce and time steps
+- **WHEN** a test has two produce blocks to the same stream, the first with `advanceWallClockTime: 1m`
+- **THEN** a punctuation SHALL run after the first block's messages and before the second block's messages
+
+#### Scenario: Produce block without messages
+- **WHEN** a produce block sets `to` and `advanceWallClockTime` but has no messages
+- **THEN** the runner SHALL accept it and only advance the wall-clock time
+
+#### Scenario: Invalid duration
+- **WHEN** `advanceWallClockTime` is not a valid KSML duration, or is negative
+- **THEN** the parser SHALL reject the file with an error identifying the produce block

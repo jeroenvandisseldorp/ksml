@@ -28,18 +28,20 @@ import io.axual.ksml.metric.MetricTags;
 import io.axual.ksml.python.Invoker;
 import io.stoatflow.core.topology.Reducer;
 
+import static io.axual.ksml.data.object.DataObject.nullIfNone;
+
 public class UserReducer extends Invoker implements Reducer<Object> {
     private static final NativeDataObjectMapper NATIVE_MAPPER = new DataObjectFlattener();
 
     public UserReducer(UserFunction function, MetricTags tags) {
         super(function, tags, KSMLDSL.Functions.TYPE_REDUCER);
         verifyParameterCount(2);
-        verify(function.parameters[0].type().equals(function.parameters[1].type()), "Reducer should take two parameters of the same dataType");
-        verifyResultType(function.parameters[0].type());
+        verify(function.definition.parameters()[0].type().equals(function.definition.parameters()[1].type()), "Reducer should take two parameters of the same dataType");
+        verifyResultType(function.definition.parameters()[0].type());
     }
 
     @Override
     public DataObject apply(Object value1, Object value2) {
-        return timeExecutionOf(() -> function.call(NATIVE_MAPPER.toDataObject(value1), NATIVE_MAPPER.toDataObject(value2)));
+        return timeExecutionOf(() -> nullIfNone(function.call(NATIVE_MAPPER.toDataObject(value1), NATIVE_MAPPER.toDataObject(value2))));
     }
 }

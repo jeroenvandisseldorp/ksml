@@ -20,20 +20,37 @@ package io.axual.ksml.runner.producer;
  * =========================LICENSE_END==================================
  */
 
+import io.axual.ksml.data.notation.Notation;
+import io.axual.ksml.data.notation.NotationContext;
 import io.axual.ksml.data.notation.binary.BinaryNotation;
+import io.axual.ksml.data.notation.avro.AvroNotation;
+import io.axual.ksml.data.notation.avro.confluent.ConfluentAvroNotationProvider;
 import io.axual.ksml.data.notation.json.JsonNotation;
+import io.axual.ksml.data.notation.jsonschema.JsonSchemaNotation;
+import io.axual.ksml.data.notation.jsonschema.confluent.ConfluentJsonSchemaNotationProvider;
+import io.axual.ksml.data.notation.protobuf.ProtoFileParser;
+import io.axual.ksml.data.notation.protobuf.ProtobufDescriptorSchemaMapper;
+import io.axual.ksml.data.notation.protobuf.ProtobufMessageMapper;
+import io.axual.ksml.data.notation.protobuf.ProtobufNotation;
+import io.axual.ksml.data.notation.protobuf.ProtobufWriteException;
 import io.axual.ksml.data.object.DataInteger;
 import io.axual.ksml.data.object.DataObject;
 import io.axual.ksml.data.object.DataList;
+import io.axual.ksml.data.object.DataNull;
 import io.axual.ksml.data.object.DataString;
 import io.axual.ksml.data.object.DataStruct;
 import io.axual.ksml.data.object.DataTuple;
+import io.axual.ksml.data.schema.DataSchema;
+import io.axual.ksml.data.schema.StructSchema;
+import io.axual.ksml.data.type.StructType;
 import io.axual.ksml.definition.DefinitionConstants;
+import io.axual.ksml.definition.FunctionDefinition;
 import io.axual.ksml.definition.ParameterDefinition;
 import io.axual.ksml.definition.ProducerDefinition;
+import io.axual.ksml.definition.PythonSource;
+import io.axual.ksml.execution.ErrorHandler;
 import io.axual.ksml.execution.ExecutionContext;
 import io.axual.ksml.metric.MetricTags;
-import io.axual.ksml.store.StateStores;
 import io.axual.ksml.type.UserType;
 import io.axual.ksml.user.UserFunction;
 import io.axual.ksml.user.UserGenerator;
@@ -43,16 +60,22 @@ import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.header.Headers;
+import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.Serializer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -70,15 +93,38 @@ class ExecutableProducerTest {
 
     private static final UserType STRING_TYPE = new UserType(DataString.DATATYPE);
     private static final String TOPIC = "output-topic";
+    private static final StructSchema ORDER_SCHEMA = new StructSchema("io.axual.test", "Order", null,
+            List.of(new StructSchema.Field("amount", DataSchema.INTEGER_SCHEMA)));
+    private static final UserType ORDER_TYPE_JSON_SCHEMA = new UserType(JsonSchemaNotation.NOTATION_NAME, new StructType(ORDER_SCHEMA));
+
+    private Notation previousJsonSchema;
+    private Notation previousAvro;
 
     @BeforeEach
     void registerNotations() {
+        previousJsonSchema = ExecutionContext.INSTANCE.notationLibrary().getIfExists(JsonSchemaNotation.NOTATION_NAME);
+        previousAvro = ExecutionContext.INSTANCE.notationLibrary().getIfExists(AvroNotation.NOTATION_NAME);
+
         // DataObjectConverter.convert resolves notations from the ExecutionContext, so the default
         // notation must be registered for the type conversions inside shapeMessage to work.
         final var jsonNotation = new JsonNotation();
         ExecutionContext.INSTANCE.notationLibrary().register(JsonNotation.NOTATION_NAME, jsonNotation);
         final var binaryNotation = new BinaryNotation(jsonNotation::serde);
         ExecutionContext.INSTANCE.notationLibrary().register(UserType.DEFAULT_NOTATION, binaryNotation);
+    }
+
+    @AfterEach
+    void restoreVendorNotations() {
+        restore(JsonSchemaNotation.NOTATION_NAME, previousJsonSchema);
+        restore(AvroNotation.NOTATION_NAME, previousAvro);
+    }
+
+    private static void restore(String name, Notation previous) {
+        if (previous != null) {
+            ExecutionContext.INSTANCE.notationLibrary().register(name, previous);
+        } else {
+            ExecutionContext.INSTANCE.notationLibrary().unregister(name);
+        }
     }
 
     private static ProducerStrategy acceptingStrategy() {
@@ -167,15 +213,66 @@ class ExecutableProducerTest {
         assertThat(shaped.right()).isEqualTo(new DataString("v"));
     }
 
+    @Test
+    @DisplayName("A None key or value stays null, so it is written as a tombstone")
+    void shapeMessageKeepsNoneNull() {
+        final var tuple = new DataTuple(DataNull.INSTANCE, DataNull.INSTANCE);
+
+        final var shaped = ExecutableProducer.shapeMessage(tuple, STRING_TYPE, ORDER_TYPE_JSON_SCHEMA, acceptingStrategy());
+
+        assertThat(shaped).isNotNull();
+        assertThat(shaped.left()).isNull();
+        assertThat(shaped.right()).isNull();
+    }
+
+    static Stream<UserType> structTypes() {
+        return Stream.of(
+                new UserType(JsonNotation.NOTATION_NAME, new StructType()),
+                new UserType(AvroNotation.NOTATION_NAME, new StructType(ORDER_SCHEMA)),
+                ORDER_TYPE_JSON_SCHEMA);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("structTypes")
+    @DisplayName("The producer serializer writes a typed null as a tombstone, for every notation")
+    void typedNullValueIsTombstone(UserType valueType) {
+        registerVendorNotations();
+        final var serializer = ExecutableProducer.serializerFor(valueType, false, Map.of());
+
+        assertThat(serializer.serialize(TOPIC, new RecordHeaders(), new DataStruct(null, true))).isNull();
+    }
+
+    @Test
+    @DisplayName("A None key is written as a null key")
+    void noneKeyIsNullKey() {
+        registerVendorNotations();
+        final var serializer = ExecutableProducer.serializerFor(ORDER_TYPE_JSON_SCHEMA, true, Map.of());
+
+        assertThat(serializer.serialize(TOPIC, new RecordHeaders(), null)).isNull();
+    }
+
+    private static void registerVendorNotations() {
+        final var context = new NotationContext(Map.of("schema.registry.url", "mock://executable-producer-test", "auto.register.schemas", "true"));
+        ExecutionContext.INSTANCE.notationLibrary().register(JsonSchemaNotation.NOTATION_NAME,
+                new ConfluentJsonSchemaNotationProvider().createNotation(context));
+        ExecutionContext.INSTANCE.notationLibrary().register(AvroNotation.NOTATION_NAME,
+                new ConfluentAvroNotationProvider().createNotation(context));
+    }
+
     // ---- instance-level produce tests (stubbed generator, no Python/GraalVM) -------------------
+
+    /** A function definition ns.name without code, for functions whose call is overridden. */
+    private static FunctionDefinition definition(String name, ParameterDefinition[] params, UserType resultType) {
+        return FunctionDefinition.as("generic", "ns", name, params, PythonSource.of(null, null, (String) null), resultType, null, List.of());
+    }
 
     /** A generator UserFunction whose {@code call} returns a fixed value, avoiding the Python runtime. */
     private static UserFunction generatorReturning(DataObject result) {
         // A generator must declare the tuple/list-of-tuples result type expected by UserGenerator.
         final var generatorResultType = new UserType(UserGenerator.EXPECTED_RESULT_TYPE);
-        return new UserFunction("ns", "gen", new ParameterDefinition[0], generatorResultType, List.of()) {
+        return new UserFunction(definition("gen", new ParameterDefinition[0], generatorResultType)) {
             @Override
-            public DataObject call(StateStores stores, DataObject... parameters) {
+            public DataObject call(Map<String, Object> injections, DataObject... parameters) {
                 return result;
             }
         };
@@ -189,7 +286,7 @@ class ExecutableProducerTest {
     /** A "produce once" strategy (no interval/count/until), so no Python predicates are needed. */
     private static ProducerStrategy onceStrategy(MetricTags tags) {
         final var definition = new ProducerDefinition(null, null, null, null, null, null, null);
-        return new ProducerStrategy(null, "ns", "gen", tags, definition);
+        return new ProducerStrategy(null, "gen", tags, definition);
     }
 
     private static Serializer<Object> passthroughSerializer() {
@@ -225,9 +322,9 @@ class ExecutableProducerTest {
                 new ParameterDefinition("value", DataString.DATATYPE),
                 new ParameterDefinition("numPartitions", DataInteger.DATATYPE)
         };
-        return new UserFunction("ns", "partitioner", params, resultType, List.of()) {
+        return new UserFunction(definition("partitioner", params, resultType)) {
             @Override
-            public DataObject call(StateStores stores, DataObject... parameters) {
+            public DataObject call(Map<String, Object> injections, DataObject... parameters) {
                 return result;
             }
         };
@@ -277,9 +374,9 @@ class ExecutableProducerTest {
                 new ParameterDefinition(DefinitionConstants.PARAM_HEADERS, DefinitionConstants.HEADERS_TYPE),
                 new ParameterDefinition("numPartitions", DataInteger.DATATYPE)
         };
-        final var partitioner = new UserFunction("ns", "partitioner", params, new UserType(UserStreamPartitioner.EXPECTED_RESULT_TYPE), List.of()) {
+        final var partitioner = new UserFunction(definition("partitioner", params, new UserType(UserStreamPartitioner.EXPECTED_RESULT_TYPE))) {
             @Override
-            public DataObject call(StateStores stores, DataObject... parameters) {
+            public DataObject call(Map<String, Object> injections, DataObject... parameters) {
                 seenHeaders.set(parameters[3]);
                 return new DataInteger(1);
             }
@@ -391,6 +488,142 @@ class ExecutableProducerTest {
         assertThat(mockProducer.history().get(0).topic()).isEqualTo(TOPIC);
         // A single-shot producer should not ask to be rescheduled.
         assertThat(producer.shouldReschedule()).isFalse();
+    }
+
+    /** A producer whose generator returns good1, bad and good2; the value serializer fails for "bad". */
+    private static ExecutableProducer producerWithUnserializableMessage() {
+        final var messages = new DataList();
+        messages.add(new DataTuple(new DataString("k1"), new DataString("good1")));
+        messages.add(new DataTuple(new DataString("k2"), new DataString("bad")));
+        messages.add(new DataTuple(new DataString("k3"), new DataString("good2")));
+        final Serializer<Object> failingSerializer = (topic, data) -> {
+            if (new DataString("bad").equals(data)) throw new IllegalArgumentException("value does not match the schema");
+            return data.toString().getBytes(StandardCharsets.UTF_8);
+        };
+        final var tags = new MetricTags();
+        final var target = new ExecutableProducer.ProducerTarget(
+                TOPIC, STRING_TYPE, STRING_TYPE, passthroughSerializer(), failingSerializer);
+        // count: 3 and batchSize: 3, so one call handles all three messages
+        final var strategy = new ProducerStrategy(null, "gen", tags, new ProducerDefinition(null, null, null, null, 3L, 3L, null));
+        return new ExecutableProducer(generatorReturning(messages), strategy, tags, null, target);
+    }
+
+    private static void setProduceHandler(ErrorHandler.HandlerType type) {
+        ExecutionContext.INSTANCE.errorHandling().setProduceHandler(new ErrorHandler(true, "ProduceError", false, type));
+    }
+
+    @Test
+    @DisplayName("produceMessages skips a message that can not be serialized when the produce handler is continueOnFail")
+    void produceMessagesSkipsUnserializableMessageOnContinue() {
+        setProduceHandler(ErrorHandler.HandlerType.CONTINUE_ON_FAIL);
+        final var producer = producerWithUnserializableMessage();
+        final var mockProducer = new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+
+        producer.produceMessages(mockProducer);
+
+        assertThat(mockProducer.history())
+                .extracting(r -> new String(r.value(), StandardCharsets.UTF_8))
+                .containsExactly(new DataString("good1").toString(), new DataString("good2").toString());
+        // The skipped message counts for count: 3, so the producer is done
+        assertThat(producer.shouldReschedule()).isFalse();
+    }
+
+    @Test
+    @DisplayName("a producer with a count ends when all its messages can not be serialized")
+    void producerWithOnlyUnserializableMessagesEnds() {
+        setProduceHandler(ErrorHandler.HandlerType.CONTINUE_ON_FAIL);
+        final Serializer<Object> alwaysFailing = (topic, data) -> {
+            throw new IllegalArgumentException("value does not match the schema");
+        };
+        final var tags = new MetricTags();
+        final var target = new ExecutableProducer.ProducerTarget(TOPIC, STRING_TYPE, STRING_TYPE, passthroughSerializer(), alwaysFailing);
+        final var strategy = new ProducerStrategy(null, "gen", tags, new ProducerDefinition(null, null, null, null, 3L, 1L, null));
+        final var producer = new ExecutableProducer(generatorReturning(sampleTuple()), strategy, tags, null, target);
+        final var mockProducer = new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+
+        var runs = 0;
+        do {
+            producer.produceMessages(mockProducer);
+            runs++;
+        } while (producer.shouldReschedule() && runs < 10);
+
+        assertThat(runs).isEqualTo(3);
+        assertThat(mockProducer.history()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("produceMessages throws for a message that can not be serialized when the produce handler is stopOnFail")
+    void produceMessagesThrowsForUnserializableMessageOnStop() {
+        setProduceHandler(ErrorHandler.HandlerType.STOP_ON_FAIL);
+        try {
+            final var producer = producerWithUnserializableMessage();
+            final var mockProducer = new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+
+            assertThatThrownBy(() -> producer.produceMessages(mockProducer))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("value does not match the schema");
+            assertThat(mockProducer.history()).isEmpty();
+        } finally {
+            setProduceHandler(ErrorHandler.HandlerType.CONTINUE_ON_FAIL);
+        }
+    }
+
+    /** A producer whose generator returns Protobuf orders with amount 1, "abc" and 2; the real write check runs in the serializer. */
+    private static ExecutableProducer producerWithWrongProtobufField() {
+        final var descriptor = ProtoFileParser.parse(Map.of("order.proto", """
+                syntax = "proto3";
+                package shop;
+                message Order { int32 amount = 1; }
+                """), "order.proto").findMessageTypeByName("Order");
+        final var valueType = new UserType(ProtobufNotation.NOTATION_NAME, new StructType(new ProtobufDescriptorSchemaMapper().toDataSchema(descriptor)));
+        final var messages = new DataList();
+        messages.add(new DataTuple(new DataString("k1"), order(new DataInteger(1))));
+        messages.add(new DataTuple(new DataString("k2"), order(new DataString("abc"))));
+        messages.add(new DataTuple(new DataString("k3"), order(new DataInteger(2))));
+        final Serializer<Object> protobufSerializer = (topic, data) -> new ProtobufMessageMapper().toMessage((DataObject) data, descriptor).toByteArray();
+        final var tags = new MetricTags();
+        final var target = new ExecutableProducer.ProducerTarget(TOPIC, STRING_TYPE, valueType, passthroughSerializer(), protobufSerializer);
+        final var strategy = new ProducerStrategy(null, "gen", tags, new ProducerDefinition(null, null, null, null, 3L, 3L, null));
+        return new ExecutableProducer(generatorReturning(messages), strategy, tags, null, target);
+    }
+
+    private static DataStruct order(DataObject amount) {
+        final var result = new DataStruct();
+        result.put("amount", amount);
+        return result;
+    }
+
+    @Test
+    @DisplayName("produceMessages skips a Protobuf message with a wrong field value when the produce handler is continueOnFail")
+    void produceMessagesSkipsWrongProtobufFieldOnContinue() {
+        setProduceHandler(ErrorHandler.HandlerType.CONTINUE_ON_FAIL);
+        final var producer = producerWithWrongProtobufField();
+        final var mockProducer = new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+
+        producer.produceMessages(mockProducer);
+
+        // Only the orders with amount 1 and amount 2 are sent
+        assertThat(mockProducer.history()).extracting(ProducerRecord::value)
+                .containsExactly(new byte[]{8, 1}, new byte[]{8, 2});
+        assertThat(producer.shouldReschedule()).isFalse();
+    }
+
+    @Test
+    @DisplayName("produceMessages names the Protobuf field, not the value, when the produce handler is stopOnFail")
+    void produceMessagesThrowsForWrongProtobufFieldOnStop() {
+        setProduceHandler(ErrorHandler.HandlerType.STOP_ON_FAIL);
+        try {
+            final var producer = producerWithWrongProtobufField();
+            final var mockProducer = new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
+
+            assertThatThrownBy(() -> producer.produceMessages(mockProducer))
+                    .isInstanceOf(ProtobufWriteException.class)
+                    .hasMessageContaining("Protobuf message shop.Order, field 'amount'")
+                    .message().doesNotContain("abc");
+            assertThat(mockProducer.history()).isEmpty();
+        } finally {
+            setProduceHandler(ErrorHandler.HandlerType.CONTINUE_ON_FAIL);
+        }
     }
 
     @Test

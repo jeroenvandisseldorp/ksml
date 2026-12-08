@@ -29,6 +29,7 @@ import io.stoatflow.core.processor.Record;
 import io.stoatflow.core.topology.Topology;
 import io.stoatflow.core.topology.TopologyDescription;
 import io.stoatflow.testutils.TopologyTestDriver;
+import io.axual.ksml.metric.ProcessorNodeLabels.Labels;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.common.MetricName;
 import org.apache.kafka.common.metrics.KafkaMetric;
@@ -110,7 +111,7 @@ class KsmlMetricsReporterIntegrationTest {
         String nodeId = "aggregate_pipelines_main_via_step5_peek";
         TopologyDescription td = buildTopologyDescription(nodeId);
 
-        reporter = new KsmlMetricsReporter(KsmlTagEnricher.from(td));
+        reporter = new KsmlMetricsReporter(enricherOf(td, Map.of(nodeId, new Labels("aggregate", "main"))));
         reporter.setRegistry(metricsRegistry);
 
         MutableDoubleSupplier value = new MutableDoubleSupplier(302.0);
@@ -138,7 +139,10 @@ class KsmlMetricsReporterIntegrationTest {
                 "ns1_pipelines_pipe1_via_step1_filter",
                 "ns2_pipelines_pipe2_sink");
 
-        reporter = new KsmlMetricsReporter(KsmlTagEnricher.from(topologyDescription));
+        reporter = new KsmlMetricsReporter(enricherOf(topologyDescription, Map.of(
+                "ns1_pipelines_pipe1_source", new Labels("ns1", "pipe1"),
+                "ns1_pipelines_pipe1_via_step1_filter", new Labels("ns1", "pipe1"),
+                "ns2_pipelines_pipe2_sink", new Labels("ns2", "pipe2"))));
         reporter.setRegistry(metricsRegistry);
 
         record TestCase(String nodeId, String latType, double val,
@@ -176,7 +180,7 @@ class KsmlMetricsReporterIntegrationTest {
         String nodeId = "test_pipelines_main_forEach";
         TopologyDescription td = buildTopologyDescription(nodeId);
 
-        reporter = new KsmlMetricsReporter(KsmlTagEnricher.from(td));
+        reporter = new KsmlMetricsReporter(enricherOf(td, Map.of(nodeId, new Labels("test", "main"))));
         reporter.setRegistry(metricsRegistry);
 
         MutableDoubleSupplier value = new MutableDoubleSupplier(100.0);
@@ -201,7 +205,7 @@ class KsmlMetricsReporterIntegrationTest {
         String nodeId = "test_pipelines_main_forEach";
         TopologyDescription topologyDescription = buildTopologyDescription(nodeId);
 
-        reporter = new KsmlMetricsReporter(KsmlTagEnricher.from(topologyDescription));
+        reporter = new KsmlMetricsReporter(enricherOf(topologyDescription, Map.of(nodeId, new Labels("test", "main"))));
         reporter.setRegistry(metricsRegistry);
 
         MutableDoubleSupplier value = new MutableDoubleSupplier(100.0);
@@ -226,7 +230,7 @@ class KsmlMetricsReporterIntegrationTest {
         String nodeId = "test_pipelines_main_forEach";
         TopologyDescription td = buildTopologyDescription(nodeId);
 
-        reporter = new KsmlMetricsReporter(KsmlTagEnricher.from(td));
+        reporter = new KsmlMetricsReporter(enricherOf(td, Map.of(nodeId, new Labels("test", "main"))));
         reporter.setRegistry(metricsRegistry);
 
         MutableDoubleSupplier supplier = new MutableDoubleSupplier(1_000.0);
@@ -248,6 +252,40 @@ class KsmlMetricsReporterIntegrationTest {
                 .isEmpty();
     }
 
+    @Test
+    void shouldIgnoreNodeWithoutLabels() throws Exception {
+        // The name has a namespace and pipeline, but these come only from the labels, as on the per-node metrics
+        String nodeId = "test_pipelines_main_forEach";
+        TopologyDescription td = buildTopologyDescription(nodeId);
+
+        reporter = new KsmlMetricsReporter(KsmlTagEnricher.from(td, ProcessorNodeLabels.EMPTY));
+        reporter.setRegistry(metricsRegistry);
+
+        reporter.metricChange(kafkaMetric("avg", nodeId, new MutableDoubleSupplier(1.0)));
+
+        assertThat(mBeanServer.queryNames(new ObjectName(JMX_DOMAIN + ":*"), null))
+                .isEmpty();
+    }
+
+
+    @Test
+    void shouldRegisterBranchLabels() throws Exception {
+        String nodeId = "shop_pipelines_returns_branch_branch2_branch_branch1_via_step1_peek";
+        TopologyDescription td = buildTopologyDescription(nodeId);
+
+        reporter = new KsmlMetricsReporter(enricherOf(td, Map.of(nodeId, new Labels("shop", "returns",
+                List.of(new MetricTag("branch", "branch2"), new MetricTag("branch_2", "branch1"))))));
+        reporter.setRegistry(metricsRegistry);
+
+        reporter.metricChange(kafkaMetric("avg", nodeId, new MutableDoubleSupplier(12.5)));
+
+        ObjectName expectedName = new ObjectName(
+                JMX_DOMAIN + ":type=record_e2e_latency_avg_ms,namespace=shop,pipeline=returns,branch=branch2,branch_2=branch1,"
+                        + "operation_name=peek,processor_node_id=" + nodeId + ",step=1,unit=ms");
+
+        assertThat(mBeanServer.queryNames(new ObjectName(JMX_DOMAIN + ":*"), null)).containsExactly(expectedName);
+        assertThat(mBeanServer.getAttribute(expectedName, "Value")).isEqualTo(12.5);
+    }
 
     @Test
     void closeShouldRemoveAllBeans() throws Exception {
@@ -255,7 +293,9 @@ class KsmlMetricsReporterIntegrationTest {
                 "test_pipelines_main_forEach",
                 "test_pipelines_main_map");
 
-        reporter = new KsmlMetricsReporter(KsmlTagEnricher.from(topologyDescription));
+        reporter = new KsmlMetricsReporter(enricherOf(topologyDescription, Map.of(
+                "test_pipelines_main_forEach", new Labels("test", "main"),
+                "test_pipelines_main_map", new Labels("test", "main"))));
         reporter.setRegistry(metricsRegistry);
 
         reporter.metricChange(kafkaMetric(
@@ -270,6 +310,11 @@ class KsmlMetricsReporterIntegrationTest {
 
         assertThat(mBeanServer.queryNames(new ObjectName(JMX_DOMAIN + ":*"), null))
                 .isEmpty();
+    }
+
+    // The enricher as the runner creates it, with the labels of the given processor nodes
+    private static KsmlTagEnricher enricherOf(TopologyDescription td, Map<String, Labels> operations) {
+        return KsmlTagEnricher.from(td, ProcessorNodeLabels.of(td, operations));
     }
 
     /**

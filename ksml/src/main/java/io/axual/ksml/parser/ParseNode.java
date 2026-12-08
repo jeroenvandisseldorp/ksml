@@ -55,11 +55,16 @@ public class ParseNode {
     private String getPathInternal(boolean includeRoot, String separator) {
         if (parent == null) return includeRoot ? name : "";
         final var parentPath = parent.getPathInternal(includeRoot, separator);
-        return !parentPath.isEmpty() ? parentPath + separator + name : name;
+        return parentPath.isEmpty() ? name : parentPath + separator + name;
     }
 
     public String longName() {
         return getPathInternal(false, "_");
+    }
+
+    public String namespace() {
+        if (parent == null) return name;
+        return parent.namespace();
     }
 
     @Override
@@ -88,7 +93,8 @@ public class ParseNode {
         return new ParseNode(this, node, appendName, tags);
     }
 
-    public List<ParseNode> children(String childTagKey, String elementPrefix) {
+    public List<ParseNode> children(String tagKey, String elementPrefix) {
+        final var childTagKey = uniqueTagKey(tagKey);
         List<ParseNode> result = new ArrayList<>();
         Set<JsonNode> seen = new HashSet<>();
         for (Map.Entry<String, JsonNode> field : node.properties()) {
@@ -105,6 +111,29 @@ public class ParseNode {
             }
         }
         return result;
+    }
+
+    // A structure inside the same structure, such as a branch inside a branch, would add the same tag key
+    // again. Metric names can not have a tag key twice, so the inner levels get "_2", "_3" and so on.
+    private String uniqueTagKey(String tagKey) {
+        if (tagKey == null || !hasTagKey(tagKey)) return tagKey;
+        var level = 2;
+        while (hasTagKey(tagKey + "_" + level)) level++;
+        return tagKey + "_" + level;
+    }
+
+    private boolean hasTagKey(String key) {
+        return tags.stream().anyMatch(tag -> tag.key().equals(key));
+    }
+
+    /**
+     * The field names of this node when it is an object.
+     *
+     * @return the field names, or an empty list when this node is not an object
+     */
+    public List<String> fieldNames() {
+        if (!node.isObject()) return List.of();
+        return node.properties().stream().map(Map.Entry::getKey).toList();
     }
 
     public boolean isNull() {

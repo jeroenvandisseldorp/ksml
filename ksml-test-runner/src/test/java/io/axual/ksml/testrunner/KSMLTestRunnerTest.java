@@ -24,6 +24,7 @@ import org.graalvm.home.Version;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
@@ -54,7 +55,11 @@ class KSMLTestRunnerTest {
             "bare-vendor-avro.yaml",
             "generator-bad-field-type-test.yaml",
             "produce-block-neither-messages-nor-generator.yaml",
-            "produce-block-both-messages-and-generator.yaml"
+            "produce-block-both-messages-and-generator.yaml",
+            "advance-wall-clock-invalid.yaml",
+            "advance-wall-clock-negative.yaml",
+            "protobuf-notation-setting-not-supported.yaml",
+            "protobuf-notation-setting-not-accepted.yaml"
     })
     void invalidDefinitionsReturnError(String testFile) {
         var runner = new KSMLTestRunner();
@@ -77,9 +82,15 @@ class KSMLTestRunnerTest {
             "sample-filter-test-python-produce.yaml",
             "sample-filter-test-module-import.yaml",
             "sample-state-store-test.yaml",
+            "sample-long-store-test.yaml",
             "sample-timestamp-test.yaml",
             "processor-filtering-transforming-complete-test.yaml",
-            "two-assert-blocks.yaml"
+            "two-assert-blocks.yaml",
+            "sample-punctuate-test.yaml",
+            "sample-filter-test-protobuf.yaml",
+            "sample-filter-test-protobuf-cf.yaml",
+            "sample-filter-test-protobuf-notations.yaml",
+            "sample-reduce-test-protobuf.yaml"
     })
     void validTestsReturnPass(String testFile) {
         var runner = new KSMLTestRunner();
@@ -117,6 +128,19 @@ class KSMLTestRunnerTest {
         assertNotNull(failed.message());
         assertTrue(failed.message().contains("AssertionError"),
                 () -> "Expected FAIL message to mention AssertionError, got: " + failed.message());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "protobuf-notation-setting-not-supported.yaml | the value 'drop' of setting 'extraFields' is not supported yet",
+            "protobuf-notation-setting-not-accepted.yaml | does not accept the setting 'wireFormat'. Settings this type accepts: extraFields, writerSchemaCheck"
+    })
+    void protobufNotationSettingErrorNamesTheSetting(String testFile, String expected) {
+        var runner = new KSMLTestRunner();
+        var result = runner.runTestFile(resource(testFile)).getFirst();
+        assertEquals(TestResult.Status.ERROR, result.status());
+        assertTrue(result.message().contains(expected),
+                () -> "Expected the message to contain \"" + expected + "\", got: " + result.message());
     }
 
     @Test

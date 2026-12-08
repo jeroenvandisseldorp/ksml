@@ -25,6 +25,7 @@ import io.stoatflow.core.state.KeyValue;
 import io.stoatflow.core.topology.Windowed;
 import io.stoatflow.core.topology.SessionWindow;
 import io.stoatflow.core.state.KeyValueIterator;
+import io.stoatflow.core.state.TimestampedKeyValueStore;
 import io.stoatflow.core.state.ValueAndTimestamp;
 import io.stoatflow.core.state.VersionedRecord;
 import io.stoatflow.core.state.WindowStoreIterator;
@@ -106,24 +107,26 @@ class ProxyUtilTest {
     }
 
     @Test
-    @DisplayName("a key-value iterator is wrapped in a proxy that delegates to it")
+    @DisplayName("a key-value iterator is wrapped in a proxy and a Python object that delegate to it")
     void keyValueIteratorWrapsInProxyAndDelegates() {
         final KeyValueIterator<Object, Object> iterator = mock();
         when(iterator.hasNext()).thenReturn(true);
-        final var proxy = ProxyUtil.toPython(iterator);
-        assertThat(proxy).isInstanceOf(KeyValueIteratorProxy.class);
-        assertThat(((KeyValueIteratorProxy) proxy).hasNext()).isTrue();
+        // Created during a Python call, the proxy is wrapped in a Python object, so a with block works
+        final var wrapped = (Value) ProxyUtil.toPython(iterator);
+        assertThat(wrapped.getMetaObject().getMetaSimpleName()).isEqualTo("KSMLStoreIterator");
+        assertThat(wrapped.invokeMember("hasNext").asBoolean()).isTrue();
         verify(iterator).hasNext();
     }
 
     @Test
-    @DisplayName("a window-store iterator is wrapped in a proxy that delegates to it")
+    @DisplayName("a window-store iterator is wrapped in a proxy and a Python object that delegate to it")
     void windowStoreIteratorWrapsInProxyAndDelegates() {
         final WindowStoreIterator<Object> iterator = mock();
         when(iterator.hasNext()).thenReturn(true);
-        final var proxy = ProxyUtil.toPython(iterator);
-        assertThat(proxy).isInstanceOf(WindowStoreIteratorProxy.class);
-        assertThat(((WindowStoreIteratorProxy) proxy).hasNext()).isTrue();
+        // Created during a Python call, the proxy is wrapped in a Python object, so a with block works
+        final var wrapped = (Value) ProxyUtil.toPython(iterator);
+        assertThat(wrapped.getMetaObject().getMetaSimpleName()).isEqualTo("KSMLStoreIterator");
+        assertThat(wrapped.invokeMember("hasNext").asBoolean()).isTrue();
         verify(iterator).hasNext();
     }
 
@@ -141,5 +144,14 @@ class ProxyUtilTest {
         final var result = (Value) ProxyUtil.toPython(windowed);
         assertThat(result.getMetaObject().getMetaSimpleName()).isEqualTo("dict");
         assertThat(result.getHashValue("key").asString()).isEqualTo("key");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    @DisplayName("a timestamped store wrapped outside record processing raises ValueError for a write without a timestamp")
+    void timestampedStoreWithoutRecordNeedsATimestamp() {
+        final TimestampedKeyValueStore<Object, Object> store = mock(TimestampedKeyValueStore.class);
+        assertThat(StoreProxyTestUtil.pythonErrorOf(pythonContext.context(), ProxyUtil.wrapStateStore(store), "store.put(\"k\", \"v\")"))
+                .startsWith("ValueError: ").contains("needs a timestamp");
     }
 }

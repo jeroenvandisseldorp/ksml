@@ -38,6 +38,7 @@ import io.axual.ksml.execution.ExecutionContext;
 import io.axual.ksml.generator.YAMLObjectMapper;
 import io.axual.ksml.operation.SensorData;
 import io.axual.ksml.parser.ParseNode;
+import io.axual.ksml.testutil.TestStreamsBuilder;
 import io.axual.ksml.type.UserType;
 import io.stoatflow.core.topology.StreamsBuilder;
 import io.stoatflow.core.topology.TopologyDescription;
@@ -64,7 +65,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @Slf4j
 @EnabledIf(value = "onGraalVM", disabledReason = "This test needs GraalVM to run")
 class BasicStreamRunTest {
-    private final StreamsBuilder streamsBuilder = new StreamsBuilder();
+    private final StreamsBuilder streamsBuilder = TestStreamsBuilder.create();
 
     @BeforeAll
     static void setup() {
@@ -96,7 +97,7 @@ class BasicStreamRunTest {
         final TopologyDescription description = topology.describe();
         log.info("{}", description);
 
-        try (TopologyTestDriver driver = new TopologyTestDriver(topology)) {
+        try (topologyGenerator; TopologyTestDriver driver = new TopologyTestDriver(topology)) {
             TestInputTopic<String, String> inputTopic = driver.createInputTopic("ksml_sensordata_avro", new StringSerializer(), new StringSerializer());
             var outputTopic = driver.createOutputTopic("ksml_sensordata_copy", new StringDeserializer(), new StringDeserializer());
             inputTopic.pipeInput("key1", "value1");
@@ -124,7 +125,7 @@ class BasicStreamRunTest {
         final TopologyDescription description = topology.describe();
         log.info("{}", description);
 
-        try (final var driver = new TopologyTestDriver(topology);
+        try (topologyGenerator; final var driver = new TopologyTestDriver(topology);
              final var serde = avroNotation.serde(new StructType(), false)) {
             TestInputTopic<String, Object> avroInputTopic = driver.createInputTopic("ksml_sensordata_avro", new StringSerializer(), serde.serializer());
             var outputTopic = driver.createOutputTopic("ksml_sensordata_filtered", new StringDeserializer(), serde.deserializer());

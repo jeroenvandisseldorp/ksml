@@ -40,7 +40,7 @@ pipelines:
         store:
           name: sensor_type_count
           type: window
-          windowSize: 1m
+          windowSize: 5s
           retention: 5m
           caching: false
 

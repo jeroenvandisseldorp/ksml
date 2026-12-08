@@ -20,13 +20,14 @@ package io.axual.ksml.execution;
  * =========================LICENSE_END==================================
  */
 
+import io.apicurio.registry.rest.client.models.ProblemDetails;
+import io.axual.ksml.data.exception.BaseException;
+import io.axual.ksml.exception.ExecutionException;
+import io.axual.ksml.exception.TopologyException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import java.io.ByteArrayOutputStream;
-import java.io.PrintStream;
-import java.nio.charset.StandardCharsets;
-
+import static io.axual.ksml.testutil.LogCapture.stderrOf;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class FatalErrorTest {
@@ -58,18 +59,37 @@ class FatalErrorTest {
 
     @Test
     @DisplayName("report does not print a cause that was already reported")
-    void reportDoesNotPrintReportedCauseAgain() {
+    void reportDoesNotPrintReportedCauseAgain() throws Exception {
         final var reported = FatalError.report(new IllegalStateException("inner"));
-        // slf4j-simple writes to System.err
-        final var originalErr = System.err;
-        final var captured = new ByteArrayOutputStream();
-        System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
-        try {
-            FatalError.report(new RuntimeException("outer", reported));
-        } finally {
-            System.setErr(originalErr);
-        }
-        final var log = captured.toString(StandardCharsets.UTF_8);
+        final var log = stderrOf(() -> FatalError.report(new RuntimeException("outer", reported)));
         assertThat(log).contains("Description: outer").doesNotContain("Description: inner");
+    }
+
+    @Test
+    @DisplayName("report describes an Apicurio ProblemDetails by its detail and status, as its message is empty")
+    void reportDescribesProblemDetails() throws Exception {
+        final var problem = new ProblemDetails();
+        problem.setDetail("Unauthorized");
+        problem.setStatus(401);
+        assertThat(stderrOf(() -> FatalError.report(problem))).contains("Description: Unauthorized(401)");
+    }
+
+    @Test
+    @DisplayName("report prints a cause once when the outer message already holds its reason")
+    void reportPrintsRepeatedCauseOnce() throws Exception {
+        final var inner = new ExecutionException("Error in function f: NameError");
+        final var outer = new TopologyException("Error in topology \"t\": " + BaseException.reasonOf(inner), inner);
+        final var log = stderrOf(() -> FatalError.report(outer));
+        assertThat(log)
+                .contains("Description: KSML topology error: Error in topology \"t\": Error in function f: NameError")
+                .doesNotContain("Above error caused")
+                .containsOnlyOnce("Description:");
+    }
+
+    @Test
+    @DisplayName("report still prints a cause with a reason of its own")
+    void reportPrintsOtherCause() throws Exception {
+        final var log = stderrOf(() -> FatalError.report(new RuntimeException("outer", new IllegalStateException("inner"))));
+        assertThat(log).contains("Description: inner").contains("Above error caused: outer");
     }
 }

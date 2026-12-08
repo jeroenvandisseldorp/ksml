@@ -43,6 +43,9 @@ ksmlRunnerConfig:
   storageDirectory: '/ksml-store/data'
   # -- Create the storageDirectory if it does not exist.
   createStorageDirectory: true
+  # -- Start without the KSML 1.x state of stores that no step uses any more, local or in a changelog topic. That state is then lost.
+  # See https://axual.github.io/ksml/migration-to-2.0.0.html
+  allowUnusedKsml1State: false
 
   # -- KSML Error handling settings. Error Handling can be defined for consume, produce and processing errors.
   errorHandling:
@@ -96,14 +99,14 @@ ksmlRunnerConfig:
     # Definition of an Apicurio schema registry
     # apicurio:
       # config:
-        # Below is an example SSL configuration for Apicurio Serialization library from Apicurio documentation
-        # apicurio.registry.request.ssl.keystore.location: /path/to/keystore.jks
-        # apicurio.registry.request.ssl.keystore.type: JKS
-        # apicurio.registry.request.ssl.keystore.password: password
-        # apicurio.registry.request.ssl.key.password: password
-        # apicurio.registry.request.ssl.truststore.location: /path/to/truststore.jks
-        # apicurio.registry.request.ssl.truststore.type: JKS
-        # apicurio.registry.request.ssl.truststore.password: password
+        # Below is an example TLS configuration for Apicurio Serialization library from Apicurio documentation
+        # apicurio.registry.tls.keystore.location: /path/to/keystore.jks
+        # apicurio.registry.tls.keystore.type: JKS
+        # apicurio.registry.tls.keystore.password: password
+        # apicurio.registry.tls.key.password: password
+        # apicurio.registry.tls.truststore.location: /path/to/truststore.jks
+        # apicurio.registry.tls.truststore.type: JKS
+        # apicurio.registry.tls.truststore.password: password
 
     # Definition of a Confluent schema registry
     # confluent:
@@ -291,6 +294,16 @@ volumes: []
 #     secretName: mysecret
 #     optional: false
 
+# -- Additional environment variables for the KSML container. The chart sets `KSML_K8S_POD_NAME`,
+# `KSML_GROUP_INSTANCE_ID` and `LOGBACK_CONFIGURATION_FILE` itself; setting one of them here fails the render.
+# Use `${env:NAME}` to put one in `ksmlRunnerConfig.kafka`.
+env: []
+# - name: KAFKA_PASSWORD
+#   valueFrom:
+#     secretKeyRef:
+#       name: my-kafka-secret
+#       key: password
+
 # -- Additional volumeMounts on the output Deployment definition.
 volumeMounts: []
 # - name: foo
@@ -356,6 +369,16 @@ store:
 #    resources:
 #      requests:
 #        storage: 1Gi
+  emptyDir:
+    # -- Size limit of the emptyDir that holds the state stores when `store.spec` is not set, and always for a Job.
+    # Kubernetes evicts the pod when the stores use more. Leave empty for no limit.
+    sizeLimit: 1Gi
+
+# -- The in-memory emptyDir on `/tmp`. RocksDB, the JVM and the Apicurio client write temporary files there. For
+# `readOnlyRootFilesystem: true`, also mount a writable volume on `/home/ksml/.cache`.
+tmp:
+  # -- Size limit of the `/tmp` emptyDir. It counts towards the memory of the container. Leave empty for no limit.
+  sizeLimit: 64Mi
 
 prometheus:
   # -- KSML prometheus server port defined in the StatefulSet/Job. Note that this must match the port defined in ksmlRunnerConfig.

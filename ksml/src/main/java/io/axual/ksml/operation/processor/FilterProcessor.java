@@ -38,7 +38,7 @@ public class FilterProcessor extends FixedKeyOperationProcessor {
     }
 
     @Override
-    public void process(@Nonnull FixedKeyRecord<Object, Object> rec) {
+    protected void processRecord(@Nonnull FixedKeyRecord<Object, Object> rec) {
         if (action.test(stores, rec)) {
             context.forward(rec);
         }

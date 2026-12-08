@@ -27,7 +27,7 @@ pipelines:
       - type: aggregate
         store:
           type: window
-          windowSize: 10m
+          windowSize: 20s
           retention: 1h
           caching: false
         initializer:

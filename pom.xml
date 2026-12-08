@@ -108,7 +108,7 @@
         <victools.version>5.0.0</victools.version>
         <wire.version>7.1.2</wire.version>
 
-        <stoatflow.version>1.0.0-rc.5-SNAPSHOT</stoatflow.version>
+        <stoatflow.version>1.0.0-rc.8</stoatflow.version>
 
         <!-- KSML schema generation -->
         <ksml.schema.output.file>docs/ksml-language-spec.json</ksml.schema.output.file>

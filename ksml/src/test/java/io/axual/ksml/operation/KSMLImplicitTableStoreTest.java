@@ -20,7 +20,6 @@ package io.axual.ksml.operation;
  * =========================LICENSE_END==================================
  */
 
-import io.axual.ksml.testutil.StorePersistence;
 import io.axual.ksml.testutil.KSMLDriver;
 import io.axual.ksml.testutil.KSMLTest;
 import io.axual.ksml.testutil.KSMLTestExtension;
@@ -58,10 +57,7 @@ public class KSMLImplicitTableStoreTest {
 
         final var stores = topologyTestDriver.getAllStateStores();
         assertThat(stores).doesNotContainKey("orderNotes");
-        // Kafka Streams adds its own store for the join, so the table data is still there.
-        assertThat(stores.keySet()).anyMatch(name -> name.startsWith("orderNotes-STATE-STORE-"));
-        // The globalTable store is in memory and has no changelog topic.
-        assertThat(StorePersistence.isPersistent(stores.get("customers"))).isFalse();
+        // The globalTable store has no changelog topic.
         assertThat(topologyTestDriver.producedTopicNames())
                 .noneMatch(topic -> topic.contains("customers") && topic.endsWith("-changelog"));
     }

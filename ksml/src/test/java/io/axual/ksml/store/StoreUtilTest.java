@@ -20,6 +20,7 @@ package io.axual.ksml.store;
  * =========================LICENSE_END==================================
  */
 
+import io.axual.ksml.testutil.StoreBuilds;
 import io.axual.ksml.data.notation.Notation;
 import io.axual.ksml.definition.KeyValueStateStoreDefinition;
 import io.axual.ksml.definition.SessionStateStoreDefinition;
@@ -122,11 +123,11 @@ class StoreUtilTest {
     @Test
     @DisplayName("builds timestamped window stores for Python, unless the store sets timestamped: false")
     void buildsTimestampedWindowStoreForProcessors() {
-        assertThat(StoreUtil.getStoreBuilder(windowStore(true, true, false, Duration.ofSeconds(60), Duration.ofSeconds(10)), false).build()).isInstanceOf(TimestampedWindowStore.class);
-        assertThat(StoreUtil.getStoreBuilder(windowStore(false, true, false, Duration.ofSeconds(60), Duration.ofSeconds(10)), false).build()).isInstanceOf(TimestampedWindowStore.class);
-        assertThat(StoreUtil.getStoreBuilder(defaultWindowStore(), false).build()).isInstanceOf(TimestampedWindowStore.class);
-        assertThat(StoreUtil.getStoreBuilder(windowStore(true, false, false, Duration.ofSeconds(60), Duration.ofSeconds(10)), false).build()).isNotInstanceOf(TimestampedWindowStore.class);
-        assertThat(StoreUtil.getStoreBuilder(windowStore(false, false, false, Duration.ofSeconds(60), Duration.ofSeconds(10)), false).build()).isNotInstanceOf(TimestampedWindowStore.class);
+        assertThat(StoreBuilds.build(StoreUtil.getStoreBuilder(windowStore(true, true, false, Duration.ofSeconds(60), Duration.ofSeconds(10)), false))).isInstanceOf(TimestampedWindowStore.class);
+        assertThat(StoreBuilds.build(StoreUtil.getStoreBuilder(windowStore(false, true, false, Duration.ofSeconds(60), Duration.ofSeconds(10)), false))).isInstanceOf(TimestampedWindowStore.class);
+        assertThat(StoreBuilds.build(StoreUtil.getStoreBuilder(defaultWindowStore(), false))).isInstanceOf(TimestampedWindowStore.class);
+        assertThat(StoreBuilds.build(StoreUtil.getStoreBuilder(windowStore(true, false, false, Duration.ofSeconds(60), Duration.ofSeconds(10)), false))).isNotInstanceOf(TimestampedWindowStore.class);
+        assertThat(StoreBuilds.build(StoreUtil.getStoreBuilder(windowStore(false, false, false, Duration.ofSeconds(60), Duration.ofSeconds(10)), false))).isNotInstanceOf(TimestampedWindowStore.class);
     }
 
     @Test
@@ -181,9 +182,9 @@ class StoreUtilTest {
     @Test
     @DisplayName("with the headers format, default stores for Python functions are headers-aware stores")
     void headersFormatProcessorStores() {
-        assertThat(StoreUtil.getStoreBuilder(defaultKeyValueStore(), true).build()).isInstanceOf(TimestampedKeyValueStoreWithHeaders.class);
-        assertThat(StoreUtil.getStoreBuilder(defaultWindowStore(), true).build()).isInstanceOf(TimestampedWindowStoreWithHeaders.class);
-        assertThat(StoreUtil.getStoreBuilder(defaultSessionStore(), true).build()).isInstanceOf(SessionStoreWithHeaders.class);
+        assertThat(StoreBuilds.build(StoreUtil.getStoreBuilder(defaultKeyValueStore(), true))).isInstanceOf(TimestampedKeyValueStoreWithHeaders.class);
+        assertThat(StoreBuilds.build(StoreUtil.getStoreBuilder(defaultWindowStore(), true))).isInstanceOf(TimestampedWindowStoreWithHeaders.class);
+        assertThat(StoreBuilds.build(StoreUtil.getStoreBuilder(defaultSessionStore(), true))).isInstanceOf(SessionStoreWithHeaders.class);
     }
 
     private static Stream<Arguments> storesWithoutHeaders() {
@@ -200,7 +201,7 @@ class StoreUtilTest {
     @DisplayName("with the headers format, in-memory, not timestamped and versioned stores are not headers-aware")
     @MethodSource("storesWithoutHeaders")
     void headersFormatSkipsUnsupportedStores(String name, StateStoreDefinition store) {
-        assertThat(isHeadersAware(StoreUtil.getStoreBuilder(store, true).build())).isFalse();
+        assertThat(isHeadersAware(StoreBuilds.build(StoreUtil.getStoreBuilder(store, true)))).isFalse();
     }
 
     private static boolean isHeadersAware(StateStore store) {

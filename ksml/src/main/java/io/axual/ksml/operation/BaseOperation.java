@@ -487,7 +487,9 @@ public abstract class BaseOperation implements StreamOperation {
     }
 
     protected Joined<Object,Object,Object> joinedOf(StreamDataType k, StreamDataType v, StreamDataType vo, Duration gracePeriod) {
-        return Joined.with(k.serde(), v.serde(), vo.serde()).withGracePeriod(gracePeriod);
+        final var joined = Joined.with(k.serde(), v.serde(), vo.serde()).withGracePeriod(gracePeriod);
+        // StoatFlow names the join processor from here, which explicit internal resource naming needs
+        return name != null ? joined.withName(name) : joined;
     }
 
     /**

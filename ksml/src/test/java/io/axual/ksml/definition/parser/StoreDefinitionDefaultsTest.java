@@ -20,6 +20,7 @@ package io.axual.ksml.definition.parser;
  * =========================LICENSE_END==================================
  */
 
+import io.axual.ksml.testutil.StoreBuilds;
 import io.axual.ksml.testutil.StorePersistence;
 import tools.jackson.databind.JsonNode;
 import io.axual.ksml.data.mapper.DataObjectFlattener;
@@ -76,8 +77,8 @@ class StoreDefinitionDefaultsTest {
 
         final var builder = StoreUtil.getStoreBuilder(store, false);
         assertThat(builder.loggingEnabled()).isTrue();
-        final var built = builder.build();
-        assertThat(StorePersistence.isPersistent(built)).isTrue();
+        final var built = StoreBuilds.build(builder);
+        assertThat(StorePersistence.isPersistent(builder)).isTrue();
         assertThat(built).isInstanceOf(TimestampedKeyValueStore.class);
     }
 
@@ -92,7 +93,7 @@ class StoreDefinitionDefaultsTest {
 
         final var builder = StoreUtil.getStoreBuilder(store, false);
         assertThat(builder.loggingEnabled()).isTrue();
-        assertThat(StorePersistence.isPersistent(builder.build())).isTrue();
+        assertThat(StorePersistence.isPersistent(builder)).isTrue();
     }
 
     @Test
@@ -107,7 +108,7 @@ class StoreDefinitionDefaultsTest {
 
         final var builder = StoreUtil.getStoreBuilder(store, false);
         assertThat(builder.loggingEnabled()).isFalse();
-        assertThat(StorePersistence.isPersistent(builder.build())).isFalse();
+        assertThat(StorePersistence.isPersistent(builder)).isFalse();
     }
 
     @Test
@@ -131,8 +132,8 @@ class StoreDefinitionDefaultsTest {
 
         final var builder = StoreUtil.getStoreBuilder(store, false);
         assertThat(builder.loggingEnabled()).isTrue();
-        final var built = builder.build();
-        assertThat(StorePersistence.isPersistent(built)).isTrue();
+        final var built = StoreBuilds.build(builder);
+        assertThat(StorePersistence.isPersistent(builder)).isTrue();
         assertThat(built).isInstanceOf(VersionedKeyValueStore.class);
     }
 
@@ -146,7 +147,7 @@ class StoreDefinitionDefaultsTest {
         final var log = stderrOf(() -> store.set(parser.parse(node)));
 
         assertThat(log).contains("WARN").contains("session_store").contains("timestamped");
-        assertThat(StoreUtil.getStoreBuilder(store.get(), false).build()).isNotNull();
+        assertThat(StoreBuilds.build(StoreUtil.getStoreBuilder(store.get(), false))).isNotNull();
     }
 
     @ParameterizedTest

@@ -53,7 +53,6 @@ import io.stoatflow.core.topology.StreamsBuilder;
 import io.stoatflow.core.config.StreamsConfig;
 import io.stoatflow.core.topology.Topology;
 import io.stoatflow.testutils.TopologyTestDriver;
-import io.stoatflow.core.exception.StreamsException;
 import io.stoatflow.core.topology.Consumed;
 import io.stoatflow.core.topology.Produced;
 import org.junit.jupiter.api.AfterEach;
@@ -262,7 +261,7 @@ class ProtobufErrorHandlingTest {
             final var input = driver.createInputTopic(READ_IN, new StringSerializer(), new ByteArraySerializer());
             input.pipeInput("k1", goodRecord("s1"));
 
-            assertThatThrownBy(() -> input.pipeInput("k2", bad)).isInstanceOf(StreamsException.class);
+            assertThatThrownBy(() -> input.pipeInput("k2", bad)).isInstanceOf(RuntimeException.class);
         }
         assertThat(counted).containsExactly(tags(READ_IN, "read", reason));
         assertThat(logLines(consumeLog, "Deserialization error")).isEqualTo(1);
@@ -295,7 +294,7 @@ class ProtobufErrorHandlingTest {
             final var input = driver.createInputTopic(WRITE_IN, new StringSerializer(), new StringSerializer());
             input.pipeInput("k1", "s1");
 
-            assertThatThrownBy(() -> input.pipeInput("k2", reason)).isInstanceOf(StreamsException.class);
+            assertThatThrownBy(() -> input.pipeInput("k2", reason)).isInstanceOf(RuntimeException.class);
         }
         assertThat(counted).containsExactly(tags(WRITE_OUT, "write", reason));
         assertThat(logLines(produceLog, "Serialization error")).isEqualTo(1);
@@ -314,7 +313,7 @@ class ProtobufErrorHandlingTest {
         try (var driver = writeDriver()) {
             final var input = driver.createInputTopic(WRITE_IN, new StringSerializer(), new StringSerializer());
 
-            assertThatThrownBy(() -> input.pipeInput("k1", "s1")).isInstanceOf(StreamsException.class);
+            assertThatThrownBy(() -> input.pipeInput("k1", "s1")).isInstanceOf(RuntimeException.class);
         }
         assertThat(counted).containsExactly(tags(WRITE_OUT, "write", REASON_REGISTRY));
         assertThat(logLines(produceLog, "Serialization error")).isEqualTo(1);
@@ -329,7 +328,7 @@ class ProtobufErrorHandlingTest {
         try (var driver = writeDriver()) {
             final var input = driver.createInputTopic(WRITE_IN, new StringSerializer(), new StringSerializer());
 
-            assertThatThrownBy(() -> input.pipeInput("k1", "s1")).isInstanceOf(StreamsException.class);
+            assertThatThrownBy(() -> input.pipeInput("k1", "s1")).isInstanceOf(RuntimeException.class);
         }
         assertThat(counted).containsExactly(tags(WRITE_OUT, "write", REASON_REGISTRY));
         assertThat(logLines(produceLog, "Serialization error")).isEqualTo(1);

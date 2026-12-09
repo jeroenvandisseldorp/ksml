@@ -520,7 +520,7 @@ class KSMLRunnerHelpersTest {
 
         // The config has no application.id, so the runner can only fail on it when it got this config
         assertThatThrownBy(() -> KSMLRunner.createStreamsRunner(definitions, kafkaConfig, ksmlConfig))
-                .isInstanceOf(org.apache.kafka.common.config.ConfigException.class)
+                .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("application.id");
     }
 

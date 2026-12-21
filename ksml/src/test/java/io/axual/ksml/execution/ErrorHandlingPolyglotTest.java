@@ -20,7 +20,6 @@ package io.axual.ksml.execution;
  * =========================LICENSE_END==================================
  */
 
-import io.stoatflow.core.exception.ProcessingHandlerResponse;
 import org.apache.kafka.common.errors.SerializationException;
 import io.stoatflow.core.exception.ErrorHandlerContext;
 import io.stoatflow.core.exception.ProcessingExceptionHandler;
@@ -75,9 +74,9 @@ class ErrorHandlingPolyglotTest {
         throw new AssertionError("Python did not raise an error");
     }
 
-    private ProcessingHandlerResponse.Result handle(Exception exception) {
+    private ProcessingExceptionHandler.Result handle(Exception exception) {
         errorHandling.setProcessHandler(new ErrorHandler(true, "ProcessError", false, CONTINUE_ON_FAIL));
-        return errorHandling.handle(new Record<>("key", "value", 0L), new RuntimeException("function failed", exception), context).getResult();
+        return errorHandling.handle(new Record<>("key", "value", 0L), new RuntimeException("function failed", exception), context).result();
     }
 
     @Test
@@ -85,20 +84,20 @@ class ErrorHandlingPolyglotTest {
     void registryErrorThroughPython() {
         final var error = errorFromPython(new IllegalStateException("could not serialize", new SerializationException(new UnknownHostException("registry"))));
         assertThat(error).isNotInstanceOf(IllegalStateException.class);
-        assertThat(handle(error)).isEqualTo(ProcessingHandlerResponse.Result.FAIL);
+        assertThat(handle(error)).isEqualTo(ProcessingExceptionHandler.Result.FAIL);
     }
 
     @Test
     @DisplayName("a Kafka Streams error raised in Python code stops processing with continueOnFail")
     void streamsErrorThroughPython() {
         assertThat(handle(errorFromPython(new StreamsException("Error encountered sending record"))))
-                .isEqualTo(ProcessingHandlerResponse.Result.FAIL);
+                .isEqualTo(ProcessingExceptionHandler.Result.FAIL);
     }
 
     @Test
     @DisplayName("any other error raised in Python code is skipped with continueOnFail")
     void otherErrorThroughPython() {
         assertThat(handle(errorFromPython(new IllegalArgumentException("bad value"))))
-                .isEqualTo(ProcessingHandlerResponse.Result.CONTINUE);
+                .isEqualTo(ProcessingExceptionHandler.Result.RESUME);
     }
 }

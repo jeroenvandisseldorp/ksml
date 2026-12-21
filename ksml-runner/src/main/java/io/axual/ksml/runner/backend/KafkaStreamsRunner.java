@@ -169,7 +169,7 @@ public class KafkaStreamsRunner implements Runner, AutoCloseable {
      * @param config The configuration for the Kafka Streams application
      */
     public KafkaStreamsRunner(Config config) {
-        this(config, StoatFlow.Companion::fromBuilder, KafkaStreamsRunner::createAdmin);
+        this(config, (streamsConfig, builder) -> new StoatFlow(builder.build(), streamsConfig), KafkaStreamsRunner::createAdmin);
     }
 
     /**
@@ -531,7 +531,6 @@ public class KafkaStreamsRunner implements Runner, AutoCloseable {
         addCleanupInterceptor(StreamsConfig.CONSUMER_PREFIX, result, true);
         addCleanupInterceptor(StreamsConfig.MAIN_CONSUMER_PREFIX, result, false);
         addCleanupInterceptor(StreamsConfig.RESTORE_CONSUMER_PREFIX, result, false);
-        addCleanupInterceptor(StreamsConfig.GLOBAL_CONSUMER_PREFIX, result, false);
 
         // ksml.storageDirectory wins over a state.dir in the Kafka config, so say so instead of ignoring it silently
         final var configuredStateDir = result.get(StreamsConfig.STATE_DIR_CONFIG);

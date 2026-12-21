@@ -21,30 +21,31 @@ package io.axual.ksml.execution;
  */
 
 import io.stoatflow.core.exception.DeserializationExceptionHandler;
-import io.stoatflow.core.exception.DeserializationHandlerResponse;
 import io.stoatflow.core.exception.ErrorHandlerContext;
 import io.stoatflow.core.exception.ProcessingExceptionHandler;
-import io.stoatflow.core.exception.ProcessingHandlerResponse;
 import io.stoatflow.core.exception.ProductionExceptionHandler;
-import io.stoatflow.core.exception.ProductionHandlerResponse;
 import io.stoatflow.core.processor.Record;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
-import org.jspecify.annotations.NonNull;
 
 public class ExecutionErrorHandler implements DeserializationExceptionHandler, ProcessingExceptionHandler, ProductionExceptionHandler {
     @Override
-    public @NonNull DeserializationHandlerResponse handle(@NonNull ErrorHandlerContext errorHandlerContext, @NonNull ConsumerRecord<byte[], byte[]> rec, @NonNull Exception exception) {
+    public DeserializationExceptionHandler.Response handleError(ErrorHandlerContext errorHandlerContext, ConsumerRecord<byte[], byte[]> rec, Exception exception) {
         return ExecutionContext.INSTANCE.errorHandling().handle(rec, exception, errorHandlerContext);
     }
 
     @Override
-    public @NonNull ProcessingHandlerResponse handle(@NonNull ErrorHandlerContext errorHandlerContext, @NonNull Record<?, ?> rec, @NonNull Exception exception) {
+    public ProcessingExceptionHandler.Response handleError(ErrorHandlerContext errorHandlerContext, Record<?, ?> rec, Exception exception) {
         return ExecutionContext.INSTANCE.errorHandling().handle(rec, exception, errorHandlerContext);
     }
 
     @Override
-    public @NonNull ProductionHandlerResponse handle(@NonNull ErrorHandlerContext errorHandlerContext, @NonNull ProducerRecord<byte[], byte[]> rec, @NonNull Exception exception) {
+    public ProductionExceptionHandler.Response handleError(ErrorHandlerContext errorHandlerContext, ProducerRecord<byte[], byte[]> rec, Exception exception) {
         return ExecutionContext.INSTANCE.errorHandling().handle(rec, exception, errorHandlerContext);
+    }
+
+    @Override
+    public ProductionExceptionHandler.Response handleSerializationError(ErrorHandlerContext errorHandlerContext, ProducerRecord<?, ?> rec, Exception exception, ProductionExceptionHandler.SerializationExceptionOrigin origin) {
+        return ExecutionContext.INSTANCE.errorHandling().handleSerializationError(errorHandlerContext, rec, exception, origin);
     }
 }

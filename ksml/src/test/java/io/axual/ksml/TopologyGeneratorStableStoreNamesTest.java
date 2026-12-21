@@ -862,7 +862,7 @@ class TopologyGeneratorStableStoreNamesTest {
         final var props = new Properties();
         props.put(StreamsConfig.APPLICATION_ID_CONFIG, APPLICATION_ID);
         props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
-        props.put(StreamsConfig.TOPOLOGY_OPTIMIZATION_CONFIG, optimization);
+        props.put("topology.optimization", optimization);
         props.put(StreamsConfig.ENSURE_EXPLICIT_INTERNAL_RESOURCE_NAMING_CONFIG, true);
         final var streamsBuilder = new StreamsBuilder(new TopologyConfig(new StreamsConfig(props)));
 

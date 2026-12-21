@@ -45,7 +45,7 @@ import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.serialization.Serializer;
-import io.axual.ksml.execution.SerializationExceptionOrigin;
+import io.stoatflow.core.exception.ProductionExceptionHandler.SerializationExceptionOrigin;
 
 import java.time.Duration;
 import java.util.ArrayList;

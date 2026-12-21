@@ -23,12 +23,12 @@ package io.axual.ksml.execution;
 import io.stoatflow.core.exception.ProductionFailedComponent;
 import io.stoatflow.core.processor.Record;
 import io.stoatflow.core.exception.DeserializationContext;
-import io.stoatflow.core.exception.DeserializationHandlerResponse;
+import io.stoatflow.core.exception.DeserializationExceptionHandler;
+import io.stoatflow.core.exception.ProcessingExceptionHandler;
+import io.stoatflow.core.exception.ProductionExceptionHandler;
 import io.stoatflow.core.exception.ErrorHandlerContext;
 import io.stoatflow.core.exception.ProcessingContext;
-import io.stoatflow.core.exception.ProcessingHandlerResponse;
 import io.stoatflow.core.exception.ProductionContext;
-import io.stoatflow.core.exception.ProductionHandlerResponse;
 import io.stoatflow.core.exception.StreamsException;
 import io.stoatflow.core.exception.StreamsUncaughtExceptionHandler;
 import lombok.extern.slf4j.Slf4j;
@@ -152,7 +152,7 @@ public class ErrorHandling {
         }
     }
 
-    public DeserializationHandlerResponse handle(ConsumerRecord<byte[], byte[]> rec, Exception exception, ErrorHandlerContext context) {
+    public DeserializationExceptionHandler.Response handle(ConsumerRecord<byte[], byte[]> rec, Exception exception, ErrorHandlerContext context) {
         if (consumeHandler.log()) {
             // log record
             final var keyStr = consumeHandler.logPayload() ? bytesToString(rec.key()) : DATA_MASK;
@@ -160,14 +160,14 @@ public class ErrorHandling {
             logError(consumeExceptionLogger, "Deserialization", context, keyStr, valueStr, exception);
         }
         return switch (consumeHandler.handlerType()) {
-            case CONTINUE_ON_FAIL -> new DeserializationHandlerResponse(DeserializationHandlerResponse.Result.CONTINUE, new ArrayList<>());
-            case STOP_ON_FAIL ->new DeserializationHandlerResponse(DeserializationHandlerResponse.Result.FAIL, new ArrayList<>());
+            case CONTINUE_ON_FAIL -> DeserializationExceptionHandler.Response.resume();
+            case STOP_ON_FAIL ->DeserializationExceptionHandler.Response.fail();
             default ->
                     throw new UnsupportedOperationException("Unsupported deserialization error handler type. Only CONTINUE_ON_FAIL or STOP_ON_FAIL are allowed.");
         };
     }
 
-    public ProcessingHandlerResponse handle(Record<?, ?> rec, Exception exception, ErrorHandlerContext context) {
+    public ProcessingExceptionHandler.Response handle(Record<?, ?> rec, Exception exception, ErrorHandlerContext context) {
         if (processHandler.log()) {
             // log record
             // Kafka Streams passes no record for an error in a punctuation
@@ -186,31 +186,31 @@ public class ErrorHandling {
                     if (processHandler.log()) {
                         processExceptionLogger.error("The error comes from Kafka Streams, for example from writing a record, so KSML stops instead of skipping it");
                     }
-                    yield new ProcessingHandlerResponse(ProcessingHandlerResponse.Result.FAIL, new ArrayList<>());
+                    yield ProcessingExceptionHandler.Response.fail();
                 }
                 // The record may be fine, so skipping it could lose a good record
                 if (isRegistryOrNetworkError(exception)) {
                     if (processHandler.log()) {
                         processExceptionLogger.error("The error comes from the schema registry or the network, not from the record, so KSML stops instead of skipping it");
                     }
-                    yield new ProcessingHandlerResponse(ProcessingHandlerResponse.Result.FAIL, new ArrayList<>());
+                    yield ProcessingExceptionHandler.Response.fail();
                 }
-                yield new ProcessingHandlerResponse(ProcessingHandlerResponse.Result.CONTINUE, new ArrayList<>());
+                yield ProcessingExceptionHandler.Response.resume();
             }
-            case STOP_ON_FAIL -> new ProcessingHandlerResponse(ProcessingHandlerResponse.Result.FAIL, new ArrayList<>());
+            case STOP_ON_FAIL -> ProcessingExceptionHandler.Response.fail();
             default ->
                     throw new UnsupportedOperationException("Unsupported processing error handler type. Only CONTINUE_ON_FAIL or STOP_ON_FAIL are allowed.");
         };
     }
 
-    public ProductionHandlerResponse handle(ProducerRecord<byte[], byte[]> rec, Exception exception, ErrorHandlerContext context) {
+    public ProductionExceptionHandler.Response handle(ProducerRecord<byte[], byte[]> rec, Exception exception, ErrorHandlerContext context) {
         // StoatFlow reports serialization errors here, with the failed component in the context
         if (context instanceof ProductionContext production) {
             if (production.getFailedOn() == ProductionFailedComponent.KEY_SERIALIZATION) {
-                return handleSerializationError(context, rec, exception, SerializationExceptionOrigin.KEY);
+                return handleSerializationError(context, rec, exception, ProductionExceptionHandler.SerializationExceptionOrigin.KEY);
             }
             if (production.getFailedOn() == ProductionFailedComponent.VALUE_SERIALIZATION) {
-                return handleSerializationError(context, rec, exception, SerializationExceptionOrigin.VALUE);
+                return handleSerializationError(context, rec, exception, ProductionExceptionHandler.SerializationExceptionOrigin.VALUE);
             }
         }
         if (produceHandler.log()) {
@@ -220,9 +220,9 @@ public class ErrorHandling {
             logError(produceExceptionLogger, "Produce", context, keyStr, valueStr, exception);
         }
         return switch (produceHandler.handlerType()) {
-            case CONTINUE_ON_FAIL -> new ProductionHandlerResponse(ProductionHandlerResponse.Result.CONTINUE, new ArrayList<>());
-            case STOP_ON_FAIL -> new ProductionHandlerResponse(ProductionHandlerResponse.Result.FAIL, new ArrayList<>());
-            case RETRY_ON_FAIL -> new ProductionHandlerResponse(ProductionHandlerResponse.Result.RETRY, new ArrayList<>());
+            case CONTINUE_ON_FAIL -> ProductionExceptionHandler.Response.resume();
+            case STOP_ON_FAIL -> ProductionExceptionHandler.Response.fail();
+            case RETRY_ON_FAIL -> ProductionExceptionHandler.Response.retry();
         };
     }
 
@@ -236,7 +236,7 @@ public class ErrorHandling {
      * @return resume for {@code continueOnFail}, fail for {@code stopOnFail} and {@code retryOnFail}, and
      * fail for an error of the schema registry or the network
      */
-    public ProductionHandlerResponse handleSerializationError(ErrorHandlerContext context, ProducerRecord<?, ?> rec, Exception exception, SerializationExceptionOrigin origin) {
+    public ProductionExceptionHandler.Response handleSerializationError(ErrorHandlerContext context, ProducerRecord<?, ?> rec, Exception exception, ProductionExceptionHandler.SerializationExceptionOrigin origin) {
         final var details = String.format("  sourceTopic=%s%n  partition=%d%n  offset=%d%n  processorNodeId=%s%n  taskId=%s%n  timestamp=%d%n",
                 context.topic() != null ? context.topic() : FIELD_NULL,
                 context.partition(),
@@ -245,8 +245,8 @@ public class ErrorHandling {
                 context.taskId(),
                 context.timestamp());
         return logAndDecideToSkip(rec.topic(), rec.key(), rec.value(), exception, origin, details)
-                ? new ProductionHandlerResponse(ProductionHandlerResponse.Result.CONTINUE, new ArrayList<>())
-                : new ProductionHandlerResponse(ProductionHandlerResponse.Result.FAIL, new ArrayList<>());
+                ? ProductionExceptionHandler.Response.resume()
+                : ProductionExceptionHandler.Response.fail();
     }
 
     /**
@@ -260,11 +260,11 @@ public class ErrorHandling {
      * @param origin       whether the key or the value could not be serialized
      * @return true when the record must be skipped, false when KSML must stop
      */
-    public boolean skipUnserializableRecord(String producerName, String topic, Object key, Object value, Exception exception, SerializationExceptionOrigin origin) {
+    public boolean skipUnserializableRecord(String producerName, String topic, Object key, Object value, Exception exception, ProductionExceptionHandler.SerializationExceptionOrigin origin) {
         return logAndDecideToSkip(topic, key, value, exception, origin, String.format("  producer=%s%n", producerName));
     }
 
-    private boolean logAndDecideToSkip(String topic, Object key, Object value, Exception exception, SerializationExceptionOrigin origin, String details) {
+    private boolean logAndDecideToSkip(String topic, Object key, Object value, Exception exception, ProductionExceptionHandler.SerializationExceptionOrigin origin, String details) {
         if (produceHandler.log() && produceExceptionLogger.isErrorEnabled()) {
             produceExceptionLogger.error("Serialization error: could not serialize the record {} for topic {}: {}\n{}  key={}\n  value={}\n",
                     origin.name().toLowerCase(Locale.ROOT),

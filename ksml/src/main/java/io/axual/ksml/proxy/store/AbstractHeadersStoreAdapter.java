@@ -50,6 +50,11 @@ abstract class AbstractHeadersStoreAdapter<S extends StateStore> implements Stat
     }
 
     @Override
+    public boolean persistent() {
+        return delegate.persistent();
+    }
+
+    @Override
     public void init(StateStoreContext stateStoreContext) {
         delegate.init(stateStoreContext);
     }

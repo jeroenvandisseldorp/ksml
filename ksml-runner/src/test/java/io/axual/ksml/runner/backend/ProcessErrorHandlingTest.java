@@ -39,6 +39,7 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import io.stoatflow.core.state.KeyValue;
 import io.stoatflow.core.topology.StreamsBuilder;
 import io.stoatflow.core.config.StreamsConfig;
+import io.stoatflow.core.exception.StreamsException;
 import io.stoatflow.core.topology.Topology;
 import io.stoatflow.testutils.TopologyTestDriver;
 import org.graalvm.home.Version;
@@ -195,7 +196,7 @@ class ProcessErrorHandlingTest {
             final var input = driver.createInputTopic("handler_in", new StringSerializer(), new StringSerializer());
             input.pipeInput("k1", "{\"amount\": 10, \"div\": 2}");
             assertThatThrownBy(() -> input.pipeInput("k2", "{\"amount\": 10, \"div\": 0}"))
-                    .isInstanceOf(RuntimeException.class)
+                    .isInstanceOf(StreamsException.class)
                     .hasStackTraceContaining("ZeroDivisionError");
             assertThat(processErrorLogLines()).isEqualTo(1);
         }
@@ -217,7 +218,7 @@ class ProcessErrorHandlingTest {
             assertThat(output.readKeyValuesToList()).extracting(kv -> kv.key).containsExactly("k1", "k2");
             // The punctuator keeps its schedule after an error
             assertThat(processErrorLogLines()).isEqualTo(2);
-            assertThat(processLog.list.getFirst().getFormattedMessage()).contains("sourceTopic=__punctuator");
+            assertThat(processLog.list.getFirst().getFormattedMessage()).contains("key=<no record>");
         }
     }
 
@@ -230,7 +231,7 @@ class ProcessErrorHandlingTest {
             input.pipeInput("k1", "{\"n\":1}");
             final var twoSeconds = Duration.ofSeconds(2);
             assertThatThrownBy(() -> driver.advanceWallClockTime(twoSeconds))
-                    .isInstanceOf(RuntimeException.class)
+                    .isInstanceOf(StreamsException.class)
                     .hasStackTraceContaining("punctuator failed");
             assertThat(processErrorLogLines()).isEqualTo(1);
         }

@@ -427,7 +427,6 @@ class GeneratedOperationStoreTest {
                   code: log.info("windowed - key={}", key)
             """;
 
-    @org.junit.jupiter.api.Disabled("StoatFlow's TopologyTestDriver does not tell whether a store is persistent")
     @Test
     @DisplayName("Kafka Streams makes the store of a step without store persistent by default")
     void generatedStoresArePersistentByDefault() {
@@ -437,7 +436,6 @@ class GeneratedOperationStoreTest {
         assertThat(StorePersistence.isPersistent(stores.get("stable_windowed_counts_count"))).isTrue();
     }
 
-    @org.junit.jupiter.api.Disabled("StoatFlow's TopologyTestDriver does not tell whether a store is persistent")
     @Test
     @DisplayName("the store of a step without store follows dsl.store.suppliers.class, as on main")
     void generatedStoresFollowDslStoreSuppliers() {

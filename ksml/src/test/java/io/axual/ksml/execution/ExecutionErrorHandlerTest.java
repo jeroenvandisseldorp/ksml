@@ -22,10 +22,10 @@ package io.axual.ksml.execution;
 
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
-import io.stoatflow.core.exception.DeserializationHandlerResponse;
+import io.stoatflow.core.exception.DeserializationExceptionHandler;
 import io.stoatflow.core.exception.ErrorHandlerContext;
-import io.stoatflow.core.exception.ProcessingHandlerResponse;
-import io.stoatflow.core.exception.ProductionHandlerResponse;
+import io.stoatflow.core.exception.ProcessingExceptionHandler;
+import io.stoatflow.core.exception.ProductionExceptionHandler;
 import io.stoatflow.core.processor.Record;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -76,22 +76,22 @@ class ExecutionErrorHandlerTest {
     @DisplayName("deserialization handling is delegated to the shared error handling")
     void delegatesDeserializationHandling() {
         final var rec = new ConsumerRecord<>("topic", 0, 0L, "k".getBytes(), "v".getBytes());
-        assertThat(handler.handle(context, rec, new RuntimeException("boom")).getResult())
-                .isEqualTo(DeserializationHandlerResponse.Result.FAIL);
+        assertThat(handler.handleError(context, rec, new RuntimeException("boom")).result())
+                .isEqualTo(DeserializationExceptionHandler.Result.FAIL);
     }
 
     @Test
     @DisplayName("processing handling is delegated to the shared error handling")
     void delegatesProcessingHandling() {
-        assertThat(handler.handle(context, new Record<>("k", "v", 0L), new RuntimeException("boom")).getResult())
-                .isEqualTo(ProcessingHandlerResponse.Result.FAIL);
+        assertThat(handler.handleError(context, new Record<>("k", "v", 0L), new RuntimeException("boom")).result())
+                .isEqualTo(ProcessingExceptionHandler.Result.FAIL);
     }
 
     @Test
     @DisplayName("production handling is delegated to the shared error handling")
     void delegatesProductionHandling() {
         final var rec = new ProducerRecord<>("topic", "k".getBytes(), "v".getBytes());
-        assertThat(handler.handle(context, rec, new RuntimeException("boom")).getResult())
-                .isEqualTo(ProductionHandlerResponse.Result.FAIL);
+        assertThat(handler.handleError(context, rec, new RuntimeException("boom")).result())
+                .isEqualTo(ProductionExceptionHandler.Result.FAIL);
     }
 }

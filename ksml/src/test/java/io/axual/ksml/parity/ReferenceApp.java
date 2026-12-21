@@ -69,7 +69,7 @@ public final class ReferenceApp {
         System.out.println("REFERENCE " + parityCase.id + " topology:\n" + topology.describe());
 
         final var stopped = new CountDownLatch(1);
-        try (final var streams = StoatFlow.Companion.fromBuilder(streamsConfig, builder)) {
+        try (final var streams = new StoatFlow(builder.build(), streamsConfig)) {
             streams.setUncaughtExceptionHandler(e -> {
                 System.out.println("REFERENCE ERROR " + ParityRunner.describe(e));
                 return StreamsUncaughtExceptionHandler.StreamThreadExceptionResponse.SHUTDOWN_CLIENT;

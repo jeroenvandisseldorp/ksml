@@ -20,6 +20,7 @@ package io.axual.ksml.operation;
  * =========================LICENSE_END==================================
  */
 
+import io.axual.ksml.testutil.StorePersistence;
 import io.axual.ksml.testutil.KSMLDriver;
 import io.axual.ksml.testutil.KSMLTest;
 import io.axual.ksml.testutil.KSMLTestExtension;
@@ -58,10 +59,11 @@ public class KSMLDefaultStoreTest {
     void defaultStoreKeepsPythonBehavior() {
         checkPythonResults();
 
-        // Python gives the same results, so check that the store without options really got the new defaults.
-        // StoatFlow's test driver does not tell whether a store is persistent, so only the store type is checked
+        // Python gives the same results, so check that the store without options really got the new defaults
         final var stores = driver.getAllStateStores();
+        assertThat(StorePersistence.isPersistent(stores.get("default_store"))).as("default_store is persistent").isTrue();
         assertThat(stores.get("default_store")).as("default_store").isInstanceOf(TimestampedKeyValueStore.class);
+        assertThat(StorePersistence.isPersistent(stores.get("old_default_store"))).as("old_default_store is persistent").isFalse();
         assertThat(stores.get("old_default_store")).as("old_default_store").isNotInstanceOf(TimestampedKeyValueStore.class);
     }
 

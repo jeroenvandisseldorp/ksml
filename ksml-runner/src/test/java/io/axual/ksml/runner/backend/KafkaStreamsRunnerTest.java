@@ -283,7 +283,7 @@ class KafkaStreamsRunnerTest {
                                                 StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "mock:9092",
                                                 StreamsConfig.MAIN_CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG, "some.other.Interceptor",
                                                 StreamsConfig.RESTORE_CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG, "some.other.Interceptor",
-                                                StreamsConfig.GLOBAL_CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG, "some.other.Interceptor"
+                                                "global.consumer." + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG, "some.other.Interceptor"
                                         ), 
                                         "test-dir", 
                                         null,
@@ -299,7 +299,7 @@ class KafkaStreamsRunnerTest {
                                                 StreamsConfig.CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG,
                                                 StreamsConfig.MAIN_CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG,
                                                 StreamsConfig.RESTORE_CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG,
-                                                StreamsConfig.GLOBAL_CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG
+                                                "global.consumer." + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG
                                         )
                                 )))
         );
@@ -543,14 +543,14 @@ class KafkaStreamsRunnerTest {
                 // Global consumer (GLOBAL_CONSUMER_PREFIX) scenarios
                 Arguments.of(
                         named("Global consumer - Empty config, add if missing = false", 
-                                new InterceptorTestCase(StreamsConfig.GLOBAL_CONSUMER_PREFIX, new HashMap<>(), false, 
+                                new InterceptorTestCase("global.consumer.", new HashMap<>(), false, 
                                         Map.of()))),
                 Arguments.of(
                         named("Global consumer - Existing interceptor config", 
-                                new InterceptorTestCase(StreamsConfig.GLOBAL_CONSUMER_PREFIX, 
-                                        Map.of(StreamsConfig.GLOBAL_CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG, "some.other.Interceptor"), 
+                                new InterceptorTestCase("global.consumer.", 
+                                        Map.of("global.consumer." + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG, "some.other.Interceptor"), 
                                         false, 
-                                        Map.of(StreamsConfig.GLOBAL_CONSUMER_PREFIX + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG, 
+                                        Map.of("global.consumer." + ConsumerConfig.INTERCEPTOR_CLASSES_CONFIG, 
                                                 "io.axual.utils.headers.cleaning.AxualHeaderCleaningInterceptor,some.other.Interceptor"))))
         );
     }

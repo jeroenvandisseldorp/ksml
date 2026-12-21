@@ -35,8 +35,8 @@ public class SuppressOperation extends BaseOperation {
 
     private SuppressOperation(OperationConfig config, Suppressed<Object> suppressed, Suppressed<Windowed<?>> suppressedWindowed) {
         super(config);
-        this.suppressed = suppressed;
-        this.suppressedWindowed = suppressedWindowed;
+        this.suppressed = suppressed != null ? suppressed.withName(name) : null;
+        this.suppressedWindowed = suppressedWindowed != null ? suppressedWindowed.withName(name) : null;
     }
 
     public static SuppressOperation create(OperationConfig config, Suppressed<Object> suppressed) {

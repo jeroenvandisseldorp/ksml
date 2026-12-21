@@ -226,6 +226,11 @@ public abstract class AbstractStateStoreProxy<T extends StateStore> implements S
     }
 
     @Override
+    public boolean persistent() {
+        return delegate.persistent();
+    }
+
+    @Override
     public void init(@Nonnull StateStoreContext stateStoreContext) {
         delegate.init(stateStoreContext);
     }

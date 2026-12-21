@@ -99,14 +99,14 @@ final class DockerParity {
         props.put(StreamsConfig.STATE_DIR_CONFIG, stateDir);
         props.putAll(sharedStreamsConfig());
         // The KSML runner uses "all" unless told otherwise (KafkaStreamsRunner.getStreamsConfig)
-        props.put(StreamsConfig.TOPOLOGY_OPTIMIZATION_CONFIG, "all");
+        props.put("topology.optimization", "all");
         props.putAll(caseConfig);
         return props;
     }
 
     private static Map<String, String> sharedStreamsConfig() {
         final var result = new TreeMap<String, String>();
-        result.put(StreamsConfig.STATESTORE_CACHE_MAX_BYTES_CONFIG, "0");
+        result.put("statestore.cache.max.bytes", "0");
         result.put(StreamsConfig.COMMIT_INTERVAL_MS_CONFIG, "100");
         result.put(StreamsConfig.MAX_TASK_IDLE_MS_CONFIG, "1000");
         result.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");

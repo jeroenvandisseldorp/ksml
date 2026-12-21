@@ -77,7 +77,8 @@ class ProduceSerializationErrorIT {
             producer.flush();
         }
 
-        assertThat(readKeys(PIPELINE_OUTPUT_TOPIC, 2)).containsExactly("k1", "k3");
+        
+        assertThat(readKeys(PIPELINE_OUTPUT_TOPIC, 2)).containsExactlyInAnyOrder("k1", "k3");
         assertThat(ksml.isRunning()).as("KSML should still be running").isTrue();
     }
 

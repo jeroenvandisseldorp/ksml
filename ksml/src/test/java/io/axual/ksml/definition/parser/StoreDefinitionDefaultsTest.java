@@ -78,7 +78,7 @@ class StoreDefinitionDefaultsTest {
         final var builder = StoreUtil.getStoreBuilder(store, false);
         assertThat(builder.loggingEnabled()).isTrue();
         final var built = StoreBuilds.build(builder);
-        assertThat(StorePersistence.isPersistent(builder)).isTrue();
+        assertThat(StorePersistence.isPersistent(StoreBuilds.build(builder))).isTrue();
         assertThat(built).isInstanceOf(TimestampedKeyValueStore.class);
     }
 
@@ -93,7 +93,7 @@ class StoreDefinitionDefaultsTest {
 
         final var builder = StoreUtil.getStoreBuilder(store, false);
         assertThat(builder.loggingEnabled()).isTrue();
-        assertThat(StorePersistence.isPersistent(builder)).isTrue();
+        assertThat(StorePersistence.isPersistent(StoreBuilds.build(builder))).isTrue();
     }
 
     @Test
@@ -108,7 +108,7 @@ class StoreDefinitionDefaultsTest {
 
         final var builder = StoreUtil.getStoreBuilder(store, false);
         assertThat(builder.loggingEnabled()).isFalse();
-        assertThat(StorePersistence.isPersistent(builder)).isFalse();
+        assertThat(StorePersistence.isPersistent(StoreBuilds.build(builder))).isFalse();
     }
 
     @Test
@@ -133,7 +133,7 @@ class StoreDefinitionDefaultsTest {
         final var builder = StoreUtil.getStoreBuilder(store, false);
         assertThat(builder.loggingEnabled()).isTrue();
         final var built = StoreBuilds.build(builder);
-        assertThat(StorePersistence.isPersistent(builder)).isTrue();
+        assertThat(StorePersistence.isPersistent(StoreBuilds.build(builder))).isTrue();
         assertThat(built).isInstanceOf(VersionedKeyValueStore.class);
     }
 

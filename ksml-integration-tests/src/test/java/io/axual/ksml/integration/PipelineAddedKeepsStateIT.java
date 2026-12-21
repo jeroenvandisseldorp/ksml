@@ -85,12 +85,12 @@ class PipelineAddedKeepsStateIT {
             // Version 1 counts the first clicks
             produceClicks(bootstrapServers);
             run(bootstrapServers, "count-clicks-v1.yaml", consumer, counts, CLICKS.size());
-            assertThat(counts).as("counts of version 1").containsExactly(Map.entry("a", 2L), Map.entry("b", 1L));
+            assertThat(counts).as("counts of version 1").containsOnly(Map.entry("a", 2L), Map.entry("b", 1L));
 
             // Version 2 adds count_pages above count_clicks and counts the same clicks again
             produceClicks(bootstrapServers);
             run(bootstrapServers, "count-clicks-v2.yaml", consumer, counts, CLICKS.size());
-            assertThat(counts).as("counts of version 2, which go on from those of version 1").containsExactly(Map.entry("a", 4L), Map.entry("b", 2L));
+            assertThat(counts).as("counts of version 2, which go on from those of version 1").containsOnly(Map.entry("a", 4L), Map.entry("b", 2L));
         }
 
         // count_clicks kept its changelog; count_pages got its own

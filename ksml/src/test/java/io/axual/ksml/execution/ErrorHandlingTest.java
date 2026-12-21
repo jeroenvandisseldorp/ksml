@@ -29,14 +29,14 @@ import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.errors.TopicAuthorizationException;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import io.stoatflow.core.exception.DeserializationContext;
-import io.stoatflow.core.exception.DeserializationHandlerResponse;
+import io.stoatflow.core.exception.DeserializationExceptionHandler;
 import io.stoatflow.core.exception.FailedComponent;
 import io.stoatflow.core.exception.ProcessingContext;
-import io.stoatflow.core.exception.ProcessingHandlerResponse;
+import io.stoatflow.core.exception.ProcessingExceptionHandler;
 import io.stoatflow.core.exception.ProductionContext;
 import io.stoatflow.core.exception.ProductionFailedComponent;
-import io.stoatflow.core.exception.ProductionHandlerResponse;
-import io.axual.ksml.execution.SerializationExceptionOrigin;
+import io.stoatflow.core.exception.ProductionExceptionHandler;
+import io.stoatflow.core.exception.ProductionExceptionHandler.SerializationExceptionOrigin;
 import io.stoatflow.core.exception.StreamsException;
 import io.stoatflow.core.exception.StreamsUncaughtExceptionHandler.StreamThreadExceptionResponse;
 import io.stoatflow.core.processor.Record;
@@ -131,16 +131,16 @@ class ErrorHandlingTest {
     @DisplayName("a continue-on-fail consume handler with payload logging returns CONTINUE")
     void deserializationContinueOnFailWithPayloadLogging() {
         errorHandling.setConsumeHandler(handler(true, true, CONTINUE_ON_FAIL));
-        assertThat(errorHandling.handle(consumerRecord(), new RuntimeException("boom"), deserializationContext()).getResult())
-                .isEqualTo(DeserializationHandlerResponse.Result.CONTINUE);
+        assertThat(errorHandling.handle(consumerRecord(), new RuntimeException("boom"), deserializationContext()).result())
+                .isEqualTo(DeserializationExceptionHandler.Result.RESUME);
     }
 
     @Test
     @DisplayName("a stop-on-fail consume handler without payload logging returns FAIL")
     void deserializationStopOnFailWithoutPayloadLogging() {
         errorHandling.setConsumeHandler(handler(true, false, STOP_ON_FAIL));
-        assertThat(errorHandling.handle(consumerRecord(), new RuntimeException("boom"), deserializationContext()).getResult())
-                .isEqualTo(DeserializationHandlerResponse.Result.FAIL);
+        assertThat(errorHandling.handle(consumerRecord(), new RuntimeException("boom"), deserializationContext()).result())
+                .isEqualTo(DeserializationExceptionHandler.Result.FAIL);
     }
 
     @Test
@@ -160,8 +160,8 @@ class ErrorHandlingTest {
     @DisplayName("a continue-on-fail process handler returns CONTINUE")
     void processingContinueOnFail() {
         errorHandling.setProcessHandler(handler(true, true, CONTINUE_ON_FAIL));
-        assertThat(errorHandling.handle(new Record<>("key", "value", 0L), new RuntimeException("boom"), processingContext()).getResult())
-                .isEqualTo(ProcessingHandlerResponse.Result.CONTINUE);
+        assertThat(errorHandling.handle(new Record<>("key", "value", 0L), new RuntimeException("boom"), processingContext()).result())
+                .isEqualTo(ProcessingExceptionHandler.Result.RESUME);
     }
 
     @Test
@@ -169,8 +169,8 @@ class ErrorHandlingTest {
     void processingContinueOnFailStopsOnStreamsError() {
         errorHandling.setProcessHandler(handler(true, true, CONTINUE_ON_FAIL));
         final var exception = new RuntimeException("python error", new StreamsException("Error encountered sending record"));
-        final var log = captureStdErr(() -> assertThat(errorHandling.handle(new Record<>("key", "value", 0L), exception, context).getResult())
-                .isEqualTo(ProcessingHandlerResponse.Result.FAIL));
+        final var log = captureStdErr(() -> assertThat(errorHandling.handle(new Record<>("key", "value", 0L), exception, context).result())
+                .isEqualTo(ProcessingExceptionHandler.Result.FAIL));
         assertThat(log).contains("KSML stops instead of skipping it");
     }
 
@@ -179,16 +179,16 @@ class ErrorHandlingTest {
     void processingContinueOnFailStopsOnRegistryError() {
         errorHandling.setProcessHandler(handler(true, true, CONTINUE_ON_FAIL));
         final var exception = new RuntimeException("could not serialize", new SerializationException(new UnknownHostException("registry")));
-        assertThat(errorHandling.handle(new Record<>("key", "value", 0L), exception, context).getResult())
-                .isEqualTo(ProcessingHandlerResponse.Result.FAIL);
+        assertThat(errorHandling.handle(new Record<>("key", "value", 0L), exception, context).result())
+                .isEqualTo(ProcessingExceptionHandler.Result.FAIL);
     }
 
     @Test
     @DisplayName("a process handler accepts a missing record, as Kafka Streams passes for an error in a punctuation")
     void processingWithoutRecord() {
         errorHandling.setProcessHandler(handler(true, true, CONTINUE_ON_FAIL));
-        assertThat(errorHandling.handle((Record<?, ?>) null, new RuntimeException("boom"), context).getResult())
-                .isEqualTo(ProcessingHandlerResponse.Result.CONTINUE);
+        assertThat(errorHandling.handle((Record<?, ?>) null, new RuntimeException("boom"), context).result())
+                .isEqualTo(ProcessingExceptionHandler.Result.RESUME);
     }
 
     @Test
@@ -203,8 +203,8 @@ class ErrorHandlingTest {
     @DisplayName("a stop-on-fail process handler returns FAIL")
     void processingStopOnFail() {
         errorHandling.setProcessHandler(handler(false, false, STOP_ON_FAIL));
-        assertThat(errorHandling.handle(new Record<>("key", "value", 0L), new RuntimeException("boom"), processingContext()).getResult())
-                .isEqualTo(ProcessingHandlerResponse.Result.FAIL);
+        assertThat(errorHandling.handle(new Record<>("key", "value", 0L), new RuntimeException("boom"), processingContext()).result())
+                .isEqualTo(ProcessingExceptionHandler.Result.FAIL);
     }
 
     @Test
@@ -224,24 +224,24 @@ class ErrorHandlingTest {
     @DisplayName("a continue-on-fail produce handler returns CONTINUE")
     void productionContinueOnFail() {
         errorHandling.setProduceHandler(handler(true, true, CONTINUE_ON_FAIL));
-        assertThat(errorHandling.handle(producerRecord(), new RuntimeException("boom"), productionContext()).getResult())
-                .isEqualTo(ProductionHandlerResponse.Result.CONTINUE);
+        assertThat(errorHandling.handle(producerRecord(), new RuntimeException("boom"), productionContext()).result())
+                .isEqualTo(ProductionExceptionHandler.Result.RESUME);
     }
 
     @Test
     @DisplayName("a stop-on-fail produce handler returns FAIL")
     void productionStopOnFail() {
         errorHandling.setProduceHandler(handler(false, false, STOP_ON_FAIL));
-        assertThat(errorHandling.handle(producerRecord(), new RuntimeException("boom"), productionContext()).getResult())
-                .isEqualTo(ProductionHandlerResponse.Result.FAIL);
+        assertThat(errorHandling.handle(producerRecord(), new RuntimeException("boom"), productionContext()).result())
+                .isEqualTo(ProductionExceptionHandler.Result.FAIL);
     }
 
     @Test
     @DisplayName("a retry-on-fail produce handler returns RETRY")
     void productionRetryOnFail() {
         errorHandling.setProduceHandler(handler(true, true, RETRY_ON_FAIL));
-        assertThat(errorHandling.handle(producerRecord(), new RuntimeException("boom"), productionContext()).getResult())
-                .isEqualTo(ProductionHandlerResponse.Result.RETRY);
+        assertThat(errorHandling.handle(producerRecord(), new RuntimeException("boom"), productionContext()).result())
+                .isEqualTo(ProductionExceptionHandler.Result.RETRY);
     }
 
     // --- serialization ---------------------------------------------------------------------------
@@ -258,24 +258,24 @@ class ErrorHandlingTest {
     @DisplayName("a continue-on-fail produce handler resumes after a serialization error")
     void serializationContinueOnFail() {
         errorHandling.setProduceHandler(handler(true, false, CONTINUE_ON_FAIL));
-        assertThat(errorHandling.handleSerializationError(context, unserializedRecord(), serializationError(), SerializationExceptionOrigin.VALUE).getResult())
-                .isEqualTo(ProductionHandlerResponse.Result.CONTINUE);
+        assertThat(errorHandling.handleSerializationError(context, unserializedRecord(), serializationError(), SerializationExceptionOrigin.VALUE).result())
+                .isEqualTo(ProductionExceptionHandler.Result.RESUME);
     }
 
     @Test
     @DisplayName("a stop-on-fail produce handler fails after a serialization error")
     void serializationStopOnFail() {
         errorHandling.setProduceHandler(handler(true, false, STOP_ON_FAIL));
-        assertThat(errorHandling.handleSerializationError(context, unserializedRecord(), serializationError(), SerializationExceptionOrigin.VALUE).getResult())
-                .isEqualTo(ProductionHandlerResponse.Result.FAIL);
+        assertThat(errorHandling.handleSerializationError(context, unserializedRecord(), serializationError(), SerializationExceptionOrigin.VALUE).result())
+                .isEqualTo(ProductionExceptionHandler.Result.FAIL);
     }
 
     @Test
     @DisplayName("a retry-on-fail produce handler fails after a serialization error, because a retry gives the same error")
     void serializationRetryOnFailStops() {
         errorHandling.setProduceHandler(handler(false, false, RETRY_ON_FAIL));
-        assertThat(errorHandling.handleSerializationError(context, unserializedRecord(), serializationError(), SerializationExceptionOrigin.VALUE).getResult())
-                .isEqualTo(ProductionHandlerResponse.Result.FAIL);
+        assertThat(errorHandling.handleSerializationError(context, unserializedRecord(), serializationError(), SerializationExceptionOrigin.VALUE).result())
+                .isEqualTo(ProductionExceptionHandler.Result.FAIL);
     }
 
     @Test
@@ -302,8 +302,8 @@ class ErrorHandlingTest {
     @DisplayName("a continue-on-fail produce handler stops for an error of the schema registry or the network")
     void serializationContinueOnFailStopsForRegistryOrNetworkError(Exception exception) {
         errorHandling.setProduceHandler(handler(true, false, CONTINUE_ON_FAIL));
-        final var log = captureStdErr(() -> assertThat(errorHandling.handleSerializationError(context, unserializedRecord(), exception, SerializationExceptionOrigin.VALUE).getResult())
-                .isEqualTo(ProductionHandlerResponse.Result.FAIL));
+        final var log = captureStdErr(() -> assertThat(errorHandling.handleSerializationError(context, unserializedRecord(), exception, SerializationExceptionOrigin.VALUE).result())
+                .isEqualTo(ProductionExceptionHandler.Result.FAIL));
         assertThat(log).contains("KSML stops instead of skipping it");
         assertThat(errorHandling.skipUnserializableRecord("my_producer", "target-topic", "k", "v", exception, SerializationExceptionOrigin.VALUE)).isFalse();
     }

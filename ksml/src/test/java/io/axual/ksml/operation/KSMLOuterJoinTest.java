@@ -20,6 +20,7 @@ package io.axual.ksml.operation;
  * =========================LICENSE_END==================================
  */
 
+import io.axual.ksml.testutil.StorePersistence;
 import io.axual.ksml.testutil.KSMLDriver;
 import io.axual.ksml.testutil.KSMLTest;
 import io.axual.ksml.testutil.KSMLTestExtension;
@@ -82,9 +83,10 @@ public class KSMLOuterJoinTest {
     void testJoinWithInMemoryStores() {
         joinAndCheckResults();
 
-        // StoatFlow's test driver does not tell whether a store is persistent, so only the store names are checked
+        // Kafka Streams makes the shared store in memory only when it recognizes thisStore's supplier as in memory
         for (final var store : List.of("left_store", "right_store", "left_store-outer-shared-join-store")) {
             assertThat(driver.getAllStateStores()).containsKey(store);
+            assertThat(StorePersistence.isPersistent(driver.getAllStateStores().get(store))).as(store).isFalse();
         }
     }
 

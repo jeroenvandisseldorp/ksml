@@ -28,6 +28,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.TimeoutException;
 
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -39,12 +40,16 @@ import java.util.function.Supplier;
  * Stops the start when an internal topic holds Protobuf data that KSML 1.x wrote. KSML 1.x wrote Protobuf in internal
  * topics in the registry format, which starts with byte 0 or 1. This version writes its own format, which starts with
  * a byte from 2 to 7, and can not read the old data: a store with a Protobuf key would silently start again from zero.
+ * StoatFlow writes a prefix before the value in the changelog topics of some stores, which also starts with byte 0.
  */
 @Slf4j
 public final class ProtobufKsml1StateCheck {
     static final Duration TIME_LIMIT = Duration.ofSeconds(5);
     // Records without Protobuf bytes, like tombstones, that the check reads at most per topic
     static final int MAX_RECORDS = 100;
+
+    // Lower values are not a timestamp but the 8-byte schema id of a registry format: as a timestamp, this is in February 1970
+    private static final long LOWEST_TIMESTAMP = 1L << 32;
 
     private enum Verdict { NO_DATA, KSML1, OTHER }
 
@@ -120,24 +125,35 @@ public final class ProtobufKsml1StateCheck {
                 final var verdict = verdict(topic, consumerRecord);
                 if (verdict != Verdict.NO_DATA) return verdict == Verdict.KSML1;
                 read++;
-                markRead(unread, consumerRecord);
             }
+            // The position also passes the commit markers of transactions, which are no records
+            unread.entrySet().removeIf(entry -> consumer.position(new TopicPartition(topic.name(), entry.getKey())) >= entry.getValue());
         }
         log.debug("Internal topic {} has no Protobuf bytes in its first {} records", topic.name(), read);
         return false;
     }
 
-    private static void markRead(Map<Integer, Long> unread, ConsumerRecord<byte[], byte[]> consumerRecord) {
-        final var end = unread.get(consumerRecord.partition());
-        if (end != null && consumerRecord.offset() + 1 >= end) unread.remove(consumerRecord.partition());
-    }
-
     // Only the Protobuf sides count: the other side can start with any byte
     private static Verdict verdict(ProtobufInternalTopics.Topic topic, ConsumerRecord<byte[], byte[]> consumerRecord) {
         final var key = topic.protobufKey() ? verdict(consumerRecord.key()) : Verdict.NO_DATA;
-        final var value = topic.protobufValue() ? verdict(consumerRecord.value()) : Verdict.NO_DATA;
+        final var value = topic.protobufValue() ? valueVerdict(consumerRecord.value()) : Verdict.NO_DATA;
         if (key == Verdict.KSML1 || value == Verdict.KSML1) return Verdict.KSML1;
         return key == Verdict.OTHER || value == Verdict.OTHER ? Verdict.OTHER : Verdict.NO_DATA;
+    }
+
+    // StoatFlow writes a prefix before a value: a flag in the stores of a stream-stream join, and the timestamp in the
+    // other stores with timestamps. Session stores and stores without timestamps have none. A value of KSML 1.x can by
+    // chance look like one with a timestamp, so such a value decides nothing, and the check reads the next record.
+    private static Verdict valueVerdict(byte[] bytes) {
+        final var verdict = verdict(bytes);
+        if (verdict != Verdict.KSML1) return verdict;
+        final var behindFlag = isOwnFormatAt(bytes, 1);
+        final var behindTimestamp = isOwnFormatAt(bytes, Long.BYTES) && ByteBuffer.wrap(bytes).getLong() >= LOWEST_TIMESTAMP && bytes[0] == 0;
+        return behindFlag || behindTimestamp ? Verdict.NO_DATA : Verdict.KSML1;
+    }
+
+    private static boolean isOwnFormatAt(byte[] bytes, int index) {
+        return bytes.length > index && bytes[index] >= 2 && bytes[index] <= 7;
     }
 
     private static Verdict verdict(byte[] bytes) {

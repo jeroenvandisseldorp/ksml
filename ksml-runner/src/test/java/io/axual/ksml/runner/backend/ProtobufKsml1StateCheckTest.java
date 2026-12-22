@@ -34,9 +34,12 @@ import org.apache.kafka.common.errors.TopicAuthorizationException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -47,6 +50,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -103,6 +107,49 @@ class ProtobufKsml1StateCheckTest {
         addTopic(CHANGELOG, consumerRecord(CHANGELOG, 0, KSML2_DATA, KSML2_DATA));
 
         assertThatCode(() -> check(List.of(new Topic(CHANGELOG, true, true)))).doesNotThrowAnyException();
+        assertThat(warnings()).isEmpty();
+    }
+
+    @Test
+    void startsWithValuesOfThisVersionBehindThePrefixesOfStoatFlow() {
+        // Bytes from the changelog topics of a key-value store and of a stream-stream join
+        final var format = HexFormat.of();
+        addTopic(CHANGELOG,
+                consumerRecord(CHANGELOG, 0, "a".getBytes(), format.parseHex("000001a29d8a31af022f70ace1bfdf4c8808061003")),
+                consumerRecord(CHANGELOG, 1, "a".getBytes(), format.parseHex("00022f70ace1bfdf4c8808011001")));
+
+        assertThatCode(() -> check(List.of(new Topic(CHANGELOG, false, true)))).doesNotThrowAnyException();
+        assertThat(warnings()).isEmpty();
+    }
+
+    @Test
+    void stopsWhenAValueOfKsml1ComesAfterOneThatLooksLikeATimestamp() {
+        addTopic(CHANGELOG,
+                consumerRecord(CHANGELOG, 0, "a".getBytes(), new byte[]{0, 0, 0, 1, 44, 0, 10, 2, 5, 1}),
+                consumerRecord(CHANGELOG, 1, "b".getBytes(), new byte[]{0, 0, 0, 1, 44, 0, 10, 2, 97, 98}));
+        final var topics = List.of(new Topic(CHANGELOG, false, true));
+
+        assertThatThrownBy(() -> check(topics)).hasMessageContaining(CHANGELOG);
+    }
+
+    @ParameterizedTest
+    @ValueSource(bytes = {0, 1})
+    void stopsWhenTheLastByteOfALongSchemaIdLooksLikeThisVersion(byte magic) {
+        addTopic(CHANGELOG, consumerRecord(CHANGELOG, 0, "a".getBytes(), new byte[]{magic, 0, 0, 0, 0, 0, 0, 0, 5, 10, 2}));
+        final var topics = List.of(new Topic(CHANGELOG, false, true));
+
+        assertThatThrownBy(() -> check(topics)).hasMessageContaining(CHANGELOG);
+    }
+
+    @Test
+    void doesNotWaitForARecordAtTheOffsetOfACommitMarker() {
+        addTopic(CHANGELOG, consumerRecord(CHANGELOG, 0, "a".getBytes(), null));
+        final var partition = new TopicPartition(CHANGELOG, 0);
+        consumer.updateEndOffsets(Map.of(partition, 2L));
+        doReturn(2L).when(consumer).position(partition);
+
+        check(List.of(new Topic(CHANGELOG, false, true)));
+
         assertThat(warnings()).isEmpty();
     }
 

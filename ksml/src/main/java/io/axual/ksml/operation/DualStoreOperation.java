@@ -33,23 +33,13 @@ import io.stoatflow.core.topology.StreamJoined;
 import java.util.HashMap;
 
 public class DualStoreOperation extends BaseOperation {
-    private static final String STORE_SUFFIX = "-store";
+    // StoatFlow names the join stores that it builds itself with these, whatever the kind of the join
+    private static final String THIS_STORE_SUFFIX = "-left-store";
+    private static final String OTHER_STORE_SUFFIX = "-right-store";
 
-    /**
-     * The kind of a stream-stream join. Kafka Streams names the join stores that it builds itself after it.
-     */
+    /** The kind of a stream-stream join. */
     protected enum StreamJoinType {
-        INNER("-this-join", "-other-join"),
-        LEFT("-this-join", "-outer-other-join"),
-        OUTER("-outer-this-join", "-outer-other-join");
-
-        private final String thisStoreSuffix;
-        private final String otherStoreSuffix;
-
-        StreamJoinType(String thisStoreSuffix, String otherStoreSuffix) {
-            this.thisStoreSuffix = thisStoreSuffix;
-            this.otherStoreSuffix = otherStoreSuffix;
-        }
+        INNER, LEFT, OUTER;
 
         // A left or outer join has a shared store for records without a match
         boolean hasSharedStore() {
@@ -99,12 +89,12 @@ public class DualStoreOperation extends BaseOperation {
         if (thisStore != null) {
             result = result.withThisStoreSupplier(StoreUtil.validatedWindowStore(thisStore, joinWindows, context.headersStoreFormat()));
         } else {
-            generatedThisStore = context.generatedWindowStore(storeName + joinType.thisStoreSuffix + STORE_SUFFIX, thisStream.keyType().userType(), thisStream.valueType().userType());
+            generatedThisStore = context.generatedWindowStore(storeName + THIS_STORE_SUFFIX, thisStream.keyType().userType(), thisStream.valueType().userType());
         }
         if (otherStore != null) {
             result = result.withOtherStoreSupplier(StoreUtil.validatedWindowStore(otherStore, joinWindows, context.headersStoreFormat()));
         } else {
-            generatedOtherStore = context.generatedWindowStore(storeName + joinType.otherStoreSuffix + STORE_SUFFIX, thisStream.keyType().userType(), otherStream.valueType().userType());
+            generatedOtherStore = context.generatedWindowStore(storeName + OTHER_STORE_SUFFIX, thisStream.keyType().userType(), otherStream.valueType().userType());
         }
         return result;
     }

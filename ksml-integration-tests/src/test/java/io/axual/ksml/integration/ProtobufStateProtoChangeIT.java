@@ -30,6 +30,7 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -78,7 +80,10 @@ class ProtobufStateProtoChangeIT {
         // The first start keeps the message of the store, and the store gets data
         runner = start("ksml-1.log");
         produce(bootstrapServers, 1, 2, 3);
-        await().atMost(TIMEOUT).until(() -> endOffset(bootstrapServers, applicationId() + "-totals_store-changelog") >= 3);
+        // StoatFlow writes only the last value of a key per commit, so the changelog topic can get one record
+        await().atMost(TIMEOUT).until(() -> Files.readString(workDirectory.resolve("ksml-1.log")).contains("'total': 6"));
+        await().atMost(TIMEOUT).until(() -> changelogRecords(bootstrapServers) >= 1);
+        assertThat(cleanupPolicy(bootstrapServers, applicationId() + "-totals_store-changelog")).as("cleanup.policy of the changelog topic").isEqualTo("compact");
         assertThat(endOffset(bootstrapServers, descriptorTopic())).as("records in the descriptor topic after the first start").isEqualTo(1);
         stopRunner();
 
@@ -142,6 +147,26 @@ class ProtobufStateProtoChangeIT {
             return admin.listOffsets(Map.of(partition, OffsetSpec.latest())).all().get().get(partition).offset();
         } catch (ExecutionException _) {
             return 0;
+        }
+    }
+
+    /** The end offsets of all partitions of the changelog topic, as StoatFlow has its own number of partitions. */
+    private long changelogRecords(String bootstrapServers) throws Exception {
+        final var topic = applicationId() + "-totals_store-changelog";
+        try (var admin = AdminClient.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers))) {
+            final var partitions = new HashMap<TopicPartition, OffsetSpec>();
+            admin.describeTopics(List.of(topic)).allTopicNames().get().get(topic).partitions()
+                    .forEach(info -> partitions.put(new TopicPartition(topic, info.partition()), OffsetSpec.latest()));
+            return admin.listOffsets(partitions).all().get().values().stream().mapToLong(result -> result.offset()).sum();
+        } catch (ExecutionException _) {
+            return 0;
+        }
+    }
+
+    private static String cleanupPolicy(String bootstrapServers, String topic) throws Exception {
+        final var resource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
+        try (var admin = AdminClient.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers))) {
+            return admin.describeConfigs(List.of(resource)).all().get().get(resource).get("cleanup.policy").value();
         }
     }
 

@@ -86,10 +86,12 @@ import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Named.named;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -950,6 +952,25 @@ class KafkaStreamsRunnerTest {
         try (final var admin = KafkaStreamsRunner.createAdmin(new StreamsConfig(props))) {
             assertThat(admin).isInstanceOf(ResolvingAdmin.class);
         }
+    }
+
+    @Test
+    @DisplayName("the consumer of the start checks does not create the topics that it looks up")
+    void checkConsumerCreatesNoTopics() {
+        final var configs = new ArrayList<Map<String, Object>>();
+        final var streamsConfig = mock(StreamsConfig.class, RETURNS_DEEP_STUBS);
+        when(streamsConfig.getApplicationId()).thenReturn("app");
+        when(streamsConfig.getBootstrapServers()).thenReturn("localhost:9092");
+        when(streamsConfig.getConsumerConfig()).thenReturn(Map.of("allow.auto.create.topics", "true"));
+        when(streamsConfig.getRestorationConsumerConfig()).thenReturn(Map.of());
+        when(streamsConfig.getKafkaClientSupplier().getRestoreConsumer(anyMap())).thenAnswer(call -> {
+            configs.add(call.getArgument(0));
+            return null;
+        });
+
+        KafkaStreamsRunner.createConsumer(streamsConfig);
+
+        assertThat(configs).singleElement().satisfies(config -> assertThat(config).containsEntry("allow.auto.create.topics", false));
     }
 
     @Test

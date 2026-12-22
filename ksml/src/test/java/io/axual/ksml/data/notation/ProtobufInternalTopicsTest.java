@@ -679,8 +679,8 @@ class ProtobufInternalTopicsTest {
         run(withoutOuterStores, null, true, (generator, driver) -> {
             // Kafka Streams names the stores after the operation, and they keep the JSON input values
             assertThat(generator.protobufInternalTopics()).contains(
-                    topic("test_stream_outer_join_outerJoin-outer-this-join-store-changelog", true, false),
-                    topic("test_stream_outer_join_outerJoin-outer-other-join-store-changelog", true, false));
+                    topic("test_stream_outer_join_outerJoin-left-store-changelog", true, false),
+                    topic("test_stream_outer_join_outerJoin-right-store-changelog", true, false));
             assertListedSidesStartWithTheMarker(generator, driver);
         });
     }

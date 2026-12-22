@@ -374,6 +374,9 @@ public class KafkaStreamsRunner implements Runner, AutoCloseable {
         consumerConfig.putAll(streamsConfig.getRestorationConsumerConfig());
         consumerConfig.remove(ConsumerConfig.GROUP_ID_CONFIG);
         consumerConfig.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        // A lookup of a changelog topic that does not exist yet must not create it: the broker would create it without
+        // compaction, and StoatFlow keeps the settings of a topic that exists
+        consumerConfig.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, false);
         consumerConfig.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
         consumerConfig.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
         consumerConfig.put(CommonClientConfigs.CLIENT_ID_CONFIG, clientId);

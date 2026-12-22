@@ -1100,9 +1100,10 @@ stream.
 - `wallClockTime`: the punctuator runs when `interval` has passed in system time, also when no records arrive.
   Calls are at least `interval` apart: Kafka Streams checks the schedule between polls, so a call can be late when
   the application is busy, and calls that were missed are not made up.
-- `streamTime`: the punctuator runs when the stream time of the task, the highest record timestamp it has seen, has
-  advanced by at least `interval` since the previous call. The first call is made with the first record. Without
-  input records, stream time does not advance and the punctuator is not called.
+- `streamTime`: the punctuator runs when the stream time has advanced by at least `interval` since the previous call.
+  The stream time is the lowest time over the inputs that receive records, so one slow input can delay the calls (see
+  [`currentStreamTimeMs()`](function-reference.md)). The first call is made with the first record. Without input
+  records, stream time does not advance and the punctuator is not called.
 
 Kafka Streams schedules the punctuator once for each stream task. With an input topic of 3 partitions, it runs in
 each of the 3 tasks, each with that task's stores.

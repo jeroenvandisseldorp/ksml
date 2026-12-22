@@ -85,7 +85,7 @@ public class DualStoreOperation extends BaseOperation {
         if (name != null) result = result.withName(name);
         result = streamJoinedLogging(thisStore, otherStore, joinType.hasSharedStore()) ? result.withLoggingEnabled(new HashMap<>()) : result.withLoggingDisabled();
         final var storeName = thisStore != null && thisStore.name() != null ? thisStore.name() : context.generatedStoreName(name);
-        if (storeName != null) result = result.withStoreName(storeName);
+        result = result.withStoreName(storeName);
         if (thisStore != null) {
             result = result.withThisStoreSupplier(StoreUtil.validatedWindowStore(thisStore, joinWindows, context.headersStoreFormat()));
         } else {

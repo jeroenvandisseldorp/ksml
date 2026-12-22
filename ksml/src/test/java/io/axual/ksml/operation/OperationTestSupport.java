@@ -356,6 +356,7 @@ final class OperationTestSupport {
         final var context = mock(TopologyBuildContext.class);
         when(context.protobufKeyChecks()).thenReturn(new ProtobufKeyChecks(new TopologyResources("test")));
         when(context.protobufInternalTopics()).thenReturn(new ProtobufInternalTopics());
+        when(context.generatedStoreName(any())).thenAnswer(invocation -> invocation.getArgument(0));
         when(context.createUserFunction(any())).thenAnswer(invocation -> {
             final FunctionDefinition definition = invocation.getArgument(0);
             return new UserFunction(definition.withNamespace("test"));

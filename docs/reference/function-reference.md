@@ -1010,9 +1010,13 @@ methods, such as `schedule`, `getStateStore` and `appConfigs`, are not available
 | `forward(key, value, timestamp=None, headers=None, to=None)` | Sends a record to the next operation, or to the operation named by `to`. Records are sent in call order. A `None` value is sent as a tombstone. See below for `timestamp`, `headers` and `to` |
 | `commit()`                                                   | Asks Kafka Streams to commit the task at its next opportunity. Kafka Streams already commits every `commit.interval.ms`, so only use this when you need a commit sooner                      |
 | `currentSystemTimeMs()`                                      | The current system time of the task, in milliseconds                                                                                                                                         |
-| `currentStreamTimeMs()`                                      | The current stream time of the task, in milliseconds                                                                                                                                         |
+| `currentStreamTimeMs()`                                      | The current stream time in milliseconds, or `-1` before the first record. See below                                                                                                          |
 | `applicationId()`                                            | The application id                                                                                                                                                                           |
 | `taskId()`                                                   | The id of the stream task, for example `"0_2"`                                                                                                                                               |
+
+The stream time is the lowest time over the inputs that receive records: for each input, the highest record timestamp
+so far. It can be lower than the timestamp of the current record, and it does not go back. An input without new
+records holds the stream time back until StoatFlow marks it as idle, by default after 5 minutes.
 
 The arguments of `forward`:
 

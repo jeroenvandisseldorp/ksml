@@ -44,6 +44,7 @@ import io.axual.ksml.stream.KTableWrapper;
 import io.axual.ksml.stream.StreamWrapper;
 import io.axual.ksml.type.UserType;
 import io.axual.ksml.user.UserFunction;
+import io.axual.ksml.user.UserTimestampExtractor;
 import io.stoatflow.core.state.KeyValueStore;
 import io.stoatflow.core.state.SessionStore;
 import io.stoatflow.core.state.WindowStore;
@@ -74,6 +75,11 @@ public class TopologyBuildContext implements AutoCloseable {
     // Whether stores are built in the headers-aware format, set with the Kafka Streams dsl.store.format config
     @Getter
     private final boolean headersStoreFormat;
+    // Whether topology.optimization includes merge.repartition.topics, which moves the steps between a key change and
+    // its repartition topic behind the topic. Key operations then mark key changes in process() and remove the schema
+    // id headers before the key change
+    @Getter
+    private final boolean mergesRepartitionTopics;
     @Getter
     private final DataObjectConverter converter = new DataObjectConverter();
 
@@ -84,18 +90,30 @@ public class TopologyBuildContext implements AutoCloseable {
     private final Map<String, Boolean> tableStores = new HashMap<>();
     // The stores of steps that declare none. Kafka Streams chooses their type and format, as on main
     private final Set<String> generatedStores = new HashSet<>();
+    // The source streams of all definitions of the topology, shared by their contexts
+    private final Map<SharedSource, StreamWrapper> sharedSources;
     private final ProtobufKeyChecks protobufKeyChecks;
     private final ProtobufInternalTopics protobufInternalTopics = new ProtobufInternalTopics();
 
     public TopologyBuildContext(StreamsBuilder builder,
                                 TopologyResources resources,
                                 PythonContextConfig pcConfig,
-                                boolean headersStoreFormat) {
+                                boolean headersStoreFormat,
+                                boolean mergesRepartitionTopics,
+                                Map<SharedSource, StreamWrapper> sharedSources) {
         this.builder = builder;
         this.resources = resources;
         this.protobufKeyChecks = new ProtobufKeyChecks(resources);
         this.pythonContext = new PythonContext(pcConfig);
         this.headersStoreFormat = headersStoreFormat;
+        this.mergesRepartitionTopics = mergesRepartitionTopics;
+        this.sharedSources = sharedSources;
+    }
+
+    /** A context that shares no source streams with the contexts of other definitions. */
+    public TopologyBuildContext(StreamsBuilder builder, TopologyResources resources, PythonContextConfig pcConfig,
+                                boolean headersStoreFormat, boolean mergesRepartitionTopics) {
+        this(builder, resources, pcConfig, headersStoreFormat, mergesRepartitionTopics, new HashMap<>());
     }
 
     // Closes the Python context. Without this, the GraalVM context stays in memory after the topology is gone.
@@ -318,7 +336,7 @@ public class TopologyBuildContext implements AutoCloseable {
         // register it and return it here.
         var result = streamWrappersByTopic.get(definition.topic());
         if (result == null) {
-            result = buildWrapper(definition.topic(), definition);
+            result = sharedOrNewWrapper(definition);
             streamWrappersByTopic.put(definition.topic(), result);
             protobufKeyChecks.source(definition, result);
         }
@@ -328,10 +346,30 @@ public class TopologyBuildContext implements AutoCloseable {
         return result;
     }
 
+    // Kafka Streams merges the sources of definitions that read the same topic. StoatFlow allows one source per topic,
+    // so a definition gets the stream of an earlier definition that reads the topic in the same way
+    private StreamWrapper sharedOrNewWrapper(TopicDefinition definition) {
+        if (!(definition instanceof StreamDefinition) || definition.tsExtractor() != null) return buildWrapper(definition.topic(), definition);
+        final var source = new SharedSource(definition.topic(), definition.keyType().toString(), definition.valueType().toString(), definition.resetPolicy());
+        final var shared = sharedSources.get(source);
+        if (shared != null) return shared;
+        final var result = buildWrapper(definition.topic(), definition);
+        sharedSources.put(source, result);
+        return result;
+    }
+
+    /** A topic that a definition reads as a stream, with the settings that must be equal to share the stream. */
+    public record SharedSource(String topic, String keyType, String valueType, AutoOffsetReset resetPolicy) {
+    }
+
     private <K, V> Consumed<K, V> consumedOf(String name, Serde<K> keySerde, Serde<V> valueSerde, FunctionDefinition tsExtractor, AutoOffsetReset resetPolicy) {
         var result = Consumed.<K, V>as(name);
         if (keySerde != null) result = result.withKeySerde(keySerde);
         if (valueSerde != null) result = result.withValueSerde(valueSerde);
+        if (tsExtractor != null) {
+            final var tags = defaultMetricTags();
+            result = result.withTimestampExtractor(new UserTimestampExtractor(createUserFunction(tsExtractor), tags.append("topic", name)));
+        }
         if (resetPolicy != null) result = result.withOffsetResetPolicy(resetPolicy);
         return result;
     }

@@ -147,6 +147,28 @@ public class KSMLOuterJoinTest {
     }
 
 
+    @KSMLTest(topology = "pipelines/test-outerjoin-without-stores.yaml")
+    @DisplayName("Two topics can be outer joined without declared stores, in stores named after the operation")
+    void testJoinWithoutStores() {
+        inputTopic1.pipeInput("1", "one", 100);
+        inputTopic1.pipeInput("3", "three", 100);
+        inputTopic2.pipeInput("1", "eins", 120);
+        inputTopic2.pipeInput("4", "vier", 120);
+        // the join window has passed
+        inputTopic1.pipeInput("5", "trois", 6000);
+        // StoatFlow's stream time is the lowest of the input topics, so the other topic has to pass the window too
+        inputTopic2.pipeInput("6", "sechs", 6000);
+
+        assertThat(mergedTopic.readKeyValuesToMap()).hasSize(3)
+                .containsEntry("1", "one,eins")
+                .containsEntry("3", "three,?")
+                .containsEntry("4", "?,vier");
+        assertThat(driver.getAllStateStores()).containsKeys(
+                "test_main_outerJoin-left-store",
+                "test_main_outerJoin-right-store",
+                "test_main_outerJoin-outer-store");
+    }
+
     @KSMLTest(topology = "pipelines/test-outerjoin-reference.yaml")
     @DisplayName("Two topics can be outer joined with function reference")
     void testJoinByReference() {

@@ -56,12 +56,15 @@ public class ToOperation extends BaseOperation {
         // Perform a dataType check to see if the key/value data types received matches the stream definition's types
         checkType("Target topic keyType", kt, superOf(k));
         checkType("Target topic valueType", vt, superOf(v));
+        checkWriteFrom(kt, k);
+        checkWriteFrom(vt, v);
         final var userPart = userStreamPartitionerOf(context, partitioner, k, v);
-        final var produced = producedOf(kt, vt, userPart);
+        final var produced = producedOf(kt, vt, userPart, topic.topic());
+        final var output = withoutSchemaIdHeaders(input.stream, kt, vt);
         if (produced != null)
-            input.stream.to(topic.topic(), produced);
+            output.to(topic.topic(), produced);
         else
-            input.stream.to(topic.topic());
+            output.to(topic.topic());
         return null;
     }
 }

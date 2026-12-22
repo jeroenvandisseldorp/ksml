@@ -37,6 +37,7 @@ import io.axual.ksml.data.object.DataShort;
 import io.axual.ksml.data.object.DataString;
 import io.axual.ksml.data.object.DataStruct;
 import io.axual.ksml.data.object.DataTuple;
+import io.axual.ksml.data.object.DataUInt64;
 import io.axual.ksml.data.schema.DataSchema;
 import io.axual.ksml.data.schema.MapSchema;
 import io.axual.ksml.data.schema.StructSchema;
@@ -46,6 +47,7 @@ import io.axual.ksml.data.type.MapType;
 import io.axual.ksml.data.type.StructType;
 import io.axual.ksml.data.type.TupleType;
 import io.axual.ksml.data.util.ConvertUtil;
+import io.axual.ksml.data.util.HiddenKeys;
 import io.axual.ksml.data.util.MapUtil;
 import io.axual.ksml.data.util.NumericRangeChecker;
 import io.axual.ksml.data.value.Struct;
@@ -53,6 +55,7 @@ import io.axual.ksml.data.value.Tuple;
 import lombok.extern.slf4j.Slf4j;
 
 import javax.annotation.Nullable;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -123,6 +126,7 @@ public class NativeDataObjectMapper implements DataObjectMapper<Object> {
             case Short val -> convertShortToDataObject(val, expected);
             case Integer val -> convertIntegerToDataObject(val, expected);
             case Long val -> convertLongToDataObject(val, expected);
+            case BigInteger val -> convertBigIntegerToDataObject(val, expected);
             case Double val -> convertDoubleToDataObject(val, expected);
             case Float val -> convertFloatToDataObject(val, expected);
             case byte[] val -> convertByteArrayToDataObject(val, expected);
@@ -181,6 +185,13 @@ public class NativeDataObjectMapper implements DataObjectMapper<Object> {
         if (expected == DataFloat.DATATYPE) return new DataFloat(val.floatValue());
         if (expected == DataDouble.DATATYPE) return new DataDouble(val.doubleValue());
         return new DataLong(val);
+    }
+
+    // A number above 2^63 - 1, such as a uint64 value from Python or JSON
+    private DataObject convertBigIntegerToDataObject(BigInteger val, DataType expected) {
+        if (expected == DataDouble.DATATYPE) return new DataDouble(val.doubleValue());
+        if (expected == DataFloat.DATATYPE) return new DataFloat(val.floatValue());
+        return DataUInt64.of(val);
     }
 
     private DataObject convertDoubleToDataObject(Double val, DataType expected) {
@@ -247,7 +258,7 @@ public class NativeDataObjectMapper implements DataObjectMapper<Object> {
             case Byte _ -> DataByte.DATATYPE;
             case Short _ -> DataShort.DATATYPE;
             case Integer _ -> DataInteger.DATATYPE;
-            case Long _ -> DataLong.DATATYPE;
+            case Long _, BigInteger _ -> DataLong.DATATYPE;
             case Double _ -> DataDouble.DATATYPE;
             case Float _ -> DataFloat.DATATYPE;
             case byte[] _ -> DataBytes.DATATYPE;
@@ -435,11 +446,20 @@ public class NativeDataObjectMapper implements DataObjectMapper<Object> {
      */
     protected DataObject convertMapToDataStruct(Map<String, Object> map, StructType type) {
         final var result = new DataStruct(type.schema());
+        final var own = HiddenKeys.ownId(map.get(HiddenKeys.DESCRIPTOR)) != null;
         if (type.schema() != null && !type.schema().convertsFieldValues()) {
-            map.forEach((key, value) -> result.put(key, toDataObject(null, value)));
+            map.forEach((key, value) -> {
+                final var typed = HiddenKeys.typed(key, value, own);
+                result.put(key, typed != null ? typed : toDataObject(null, value));
+            });
             return result;
         }
         map.forEach((key, value) -> {
+            final var typed = HiddenKeys.typed(key, value, own);
+            if (typed != null) {
+                result.put(key, typed);
+                return;
+            }
             final var field = type.schema() != null ? type.schema().field(key) : null;
             final var fieldSchema = field != null ? field.schema() : null;
             final var fieldType = DATA_TYPE_DATA_SCHEMA_MAPPER.fromDataSchema(fieldSchema);
@@ -476,6 +496,7 @@ public class NativeDataObjectMapper implements DataObjectMapper<Object> {
             case DataByte val -> val.value();
             case DataShort val -> val.value();
             case DataInteger val -> val.value();
+            case DataUInt64 val -> val.unsignedValue();
             case DataLong val -> val.value();
             case DataDouble val -> val.value();
             case DataFloat val -> val.value();
@@ -533,6 +554,11 @@ public class NativeDataObjectMapper implements DataObjectMapper<Object> {
                 final var value = struct.get(key) != null ? fromDataObject(struct.get(key)) : null;
                 if (field.required() || struct.containsKey(key))
                     result.put(key, value);
+            }
+            if (HiddenKeys.messageName(struct) != null) {
+                for (final var key : List.of(HiddenKeys.DESCRIPTOR, HiddenKeys.UNKNOWN)) {
+                    if (struct.containsKey(key)) result.put(key, fromDataObject(struct.get(key)));
+                }
             }
         } else {
             struct.forEach((key, value) -> result.put(key, fromDataObject(value)));

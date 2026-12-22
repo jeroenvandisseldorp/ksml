@@ -53,4 +53,7 @@ public @interface KSMLTest {
     /** Optional boolean to build declared stores in the headers-aware format, as dsl.store.format: HEADERS does; default false. */
     boolean headersStoreFormat() default false;
 
+    /** Optional topology.optimization to build the topology with, for example StreamsConfig.NO_OPTIMIZATION; default "all", the default of the runner. */
+    String topologyOptimization() default "all";
+
 }

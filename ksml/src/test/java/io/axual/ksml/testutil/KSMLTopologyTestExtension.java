@@ -191,7 +191,8 @@ public class KSMLTopologyTestExtension implements ExecutionCondition, BeforeEach
         PythonContextConfig pythonContextConfig = PythonContextConfig.builder()
                 .modulePath(modulesDirectoryAbsolute)
                 .build();
-        topologyGenerator = new TopologyGenerator(methodName + ".app", false,
+        // Build as the runner does
+        topologyGenerator = new TopologyGenerator(methodName + ".app", true,
                 pythonContextConfig);
         final var topology = topologyGenerator.create(streamsBuilder, definitions);
         final var description = topology.describe();

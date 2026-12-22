@@ -220,6 +220,15 @@ With `continueOnFail`, KSML still stops when the error comes from the schema reg
 
 The log line names the topic and the reason. It shows the key and the value only when `logPayload` is `true`.
 
+#### Schema registry errors of Protobuf notations
+
+The Protobuf notations call the schema registry when they write a record, with the registry settings of the notation: authentication, TLS and mutual TLS, and the proxy. A read calls the registry once per schema id, for the [writer schema check](data-and-formats-reference.md#the-writer-schema-check), and reads the record with the local schema. Each call ends after 10 seconds. A Confluent Protobuf notation that sets `http.read.timeout.ms` or `http.connect.timeout.ms` above 10000 gets the larger value as the time limit. A registry error then gets one of two kinds:
+
+* The registry can not be reached: no answer within the time limit, HTTP 401, 403 or 5xx, or a TLS error. KSML stops, with every handler, because the record itself is fine. The first line of the error names the registry, the subject or the schema id, and the cause. Only a read with `writerSchemaCheck: warn` goes on: KSML reads the record without the check and tries the check again after 5 minutes.
+* A Protobuf record has a header that KSML can not read. This is a problem of the record, so the handler decides, and `continueOnFail` skips the record.
+
+Avro and JSON Schema notations keep the behaviour described above.
+
 ### Stopping KSML
 
 When an error stops processing, KSML closes Kafka Streams and exits with code 1, so Docker or Kubernetes can restart it. This happens with the `stopOnFail` handler, with `retryOnFail` for a record that can not be serialized, and with errors KSML cannot handle, for example when a producer can not send a record. Errors handled with `continueOnFail` do not stop KSML.
@@ -348,12 +357,11 @@ Configure data format serializers and deserializers. Each notation entry defines
 | `type`           | String | Yes      | Serializer implementation type           |
 | `schemaRegistry` | String | No       | Schema registry to use (if applicable)   |
 | `config`         | Object | No       | Additional properties for the serializer |
-| `wireFormat`     | String | No       | Only for `apicurio_protobuf`: the format of the records, `apicurio` (default) or `confluent`. This version accepts only `apicurio` |
-| `extraFields`    | String | No       | Only for Protobuf: what to do with a field that the message does not have, `fail` (default) or `drop`. This version accepts only `fail` |
-| `writerSchemaCheck` | String | No    | Only for Protobuf: what to do when a record was written with another schema than the one of the stream, `fail` (default) or `warn`. This version accepts only `fail`, and the check itself is not built yet |
+| `wireFormat`     | String | No       | Only for `apicurio_protobuf`: the format of the records, `apicurio` (default) or `confluent`. With `confluent` the records have the message indexes of the Confluent format after the content id, instead of the message name |
+| `extraFields`    | String | No       | Only for Protobuf: what to do with a field that the message does not have, `fail` (default) or `drop`. See [Fields that the message does not have](data-and-formats-reference.md#fields-that-the-message-does-not-have) |
+| `writerSchemaCheck` | String | No    | Only for Protobuf: what to do when a record was written with a schema that KSML can not read exactly with the schema of the stream, `fail` (default) or `warn`. See [The writer schema check](data-and-formats-reference.md#the-writer-schema-check) |
 
-A value of the last three properties that this version does not accept stops KSML at startup. See
-[Protobuf parts that are not in this version yet](../migration-to-2.0.0.md#protobuf-parts-that-are-not-in-this-version-yet).
+An unknown value of `wireFormat`, `extraFields` or `writerSchemaCheck` stops KSML at startup. Use `wireFormat: confluent` when Confluent clients read or write the topic through the Confluent API of Apicurio (`/apis/ccompat/v7`), or to write a nested message. Apicurio's own Java deserializer can not read this format. Run Apicurio without legacy-id mode (`apicurio.ccompat.legacy-id-mode.enabled=false`, the default): in that mode the Confluent API uses global ids, and KSML uses content ids.
 
 ```yaml
 ksml:
@@ -415,6 +423,33 @@ Built-in serializers (no configuration needed):
 - `json`: Schemaless JSON
 - `csv`: Comma-separated values
 - `xml`: XML format
+
+#### Protobuf topics that KSML does not own
+
+When a Protobuf notation may not register schemas, another app owns the subjects of the topics that KSML writes. KSML then writes the schema id of a version that the owner registered:
+
+* `apicurio_protobuf` with `apicurio.registry.auto-register: false` (the default), without `apicurio.registry.find-latest: true` and without `apicurio.registry.artifact.version`.
+* `confluent_protobuf`, with `auto.register.schemas: false`, without `use.latest.version`, `use.schema.id`, `use.schema.guid` and `use.latest.with.metadata`.
+
+At startup, KSML reads the versions of the subject of each output topic. For a topic that a topic name extractor gives, it does this at the first record of that topic. KSML takes the newest version that has the same shape as the message of its local `.proto` file, and writes the id of that version in every record. The same shape means the same field numbers, field types, labels, `optional` fields, `oneof` members, enum numbers, map types, names and syntax. Comments, layout, the order of nested types and most options do not count. KSML skips versions that it can not read: versions that it can not parse, versions that are disabled, and versions that the registry does not have, for example when a schema that the version imports was deleted. When the registry can not be reached, KSML stops.
+
+So the owner can add a new version, for example with one more field, while KSML runs or before a restart. KSML keeps writing the id of the version that has its shape, and readers that decode with the schema of the id read the records right.
+
+When no version has the shape of the local message, KSML stops at startup. The error names the topic, the subject and the first difference, for example:
+
+```text
+Notation protobuf can not write the value of a record to topic sensors: no version of subject 'sensors-value' has the shape of message sensor.Sensor. The newest difference: in version 2, field 2 (value) of message sensor.Sensor has type double in the local schema and string in the registered schema. Register the local schema as a new version, or change the local schema to match a registered version
+```
+
+Register the local schema as a new version, or change the local `.proto` file to match a registered version.
+
+For a topic that a topic name extractor gives, the match runs at the first record, so a record without a matching version follows `errorHandling.produce`. KSML then asks the registry again after 30 seconds, so a version that the owner registers later is used without a restart.
+
+With the Confluent Protobuf module, KSML first asks the registry for the normalized form of its schema. Register your schemas with `normalize.schemas: true` too, as Confluent advises. When the registry does not know the normalized form, KSML compares the shapes as above.
+
+With the Confluent Protobuf module, KSML uses the same subject as the Confluent serializer: the subject of the subject name strategy, in the context that `context.name.strategy` gives. A context in `schema.registry.url` (for example `http://registry:8081/contexts/.sensors`) works too. When the local `.proto` file imports other files, the owner registers the imported files as references, under any subject and with any comments or layout. KSML writes with the references of the matching version, so it does not look up the imported files in the registry.
+
+KSML does not advise `apicurio.registry.find-latest: true` or `use.latest.version: true` for Protobuf. With these settings, the serializer writes the id of the newest version, also when it has another shape than the data. Readers that decode with the schema of the id can then read wrong values, without an error.
 
 ### KSML Definition Loading
 

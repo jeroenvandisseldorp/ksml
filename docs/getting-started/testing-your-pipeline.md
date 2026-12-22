@@ -13,6 +13,8 @@ The test runner:
 
 Since the test runner is using Kafka's topology test driver, there is no infrastructure needed: no Kafka broker, no Schema Registry. Tests can be run on any machine.
 
+The test runner builds the topology with `topology.optimization: all`, the default of the KSML runner, so the steps run in the same place as in production. If you set another `topology.optimization` in the runner configuration, the test runner does not use it.
+
 A test definition file is a *suite* — it describes one pipeline plus one or more named tests that share the suite's configuration. Each test runs against a fresh `TopologyTestDriver`, so tests in the same suite are hermetic and do not share state.
 
 ## Test Definition Format
@@ -96,7 +98,7 @@ For a Protobuf stream, put the `.proto` file of the message in `schemaDirectory`
 
 The runner itself knows only `apicurio_protobuf` and `confluent_protobuf` by default. A definition that uses `protobuf` or `protobuf_cf` needs an entry with that name in the `notations` section of `ksml-runner.yaml`.
 
-The values in `messages` and in `records` are dicts with the field names of the message. Internal topics, such as the changelog of a store, are written without a registry, as in the real runner.
+The values in `messages` and in `records` are dicts with the field names of the message. A dict in `records` also has the key `@descriptor` (see [Fields that the .proto does not have](../reference/data-and-formats-reference.md#fields-that-the-proto-does-not-have)), so compare single fields, or skip the keys that start with `@` before you compare a whole dict. Internal topics, such as the changelog of a store, are written without a registry, as in the real runner.
 
 ```yaml
 schemaDirectory: schemas                   # holds SensorReading.proto and the files it imports
@@ -117,7 +119,7 @@ The `notations:` map gives a Protobuf notation its own name and settings, as the
 | `extraFields` | no | `fail` | What to do with a field that the message does not have, `fail` or `drop`. |
 | `writerSchemaCheck` | no | `fail` | What to do when a record was written with another schema than the one of the stream, `fail` or `warn`. |
 
-This version accepts only the default value of each setting, as the runner does. Another value, or a setting that the type does not have (such as `wireFormat` on `confluent_protobuf`), gives an ERROR result that names the setting. An unknown field or type in the `notations:` map is refused when the file is read.
+This version accepts `apicurio` or `confluent` for `wireFormat`, `fail` or `drop` for `extraFields`, and `fail` or `warn` for `writerSchemaCheck`, as the runner does. Another value, or a setting that the type does not have (such as `wireFormat` on `confluent_protobuf`), gives an ERROR result that names the setting. An unknown field or type in the `notations:` map is refused when the file is read.
 
 ```yaml
 notations:

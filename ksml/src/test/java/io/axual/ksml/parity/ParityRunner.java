@@ -80,11 +80,11 @@ final class ParityRunner {
      * {@code dsl.store.format} are read when the topology is built, not when it runs).
      */
     static StreamsBuilder streamsBuilder(ParityCase parityCase, String optimization) {
-        if (parityCase.config.isEmpty()) return new StreamsBuilder();
         final var props = new Properties();
         props.put(StreamsConfig.APPLICATION_ID_CONFIG, APP_ID);
         props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
         props.put("topology.optimization", optimization);
+        props.put("stoatflow.topology.processor-api-key-affinity", "PRESUMED");
         props.putAll(parityCase.config);
         return new StreamsBuilder(new TopologyConfig(new StreamsConfig(props)));
     }
@@ -164,6 +164,8 @@ final class ParityRunner {
             props.put("statestore.cache.max.bytes", 0);
             props.put("topology.optimization", optimization);
             props.put(StreamsConfig.STATE_DIR_CONFIG, stateDir.toString());
+            // As the KSML runner sets it, for both sides
+            props.put("stoatflow.topology.processor-api-key-affinity", "PRESUMED");
             props.putAll(parityCase.config);
             try (final var driver = new TopologyTestDriver(topology, props, Instant.EPOCH)) {
                 pipeAll(parityCase, driver, result);

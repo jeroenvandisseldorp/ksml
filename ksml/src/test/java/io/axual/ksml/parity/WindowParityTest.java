@@ -141,7 +141,7 @@ class WindowParityTest {
                 .pipe("in", "a", "{\"amount\":2}", 10000)
                 .pipe("in", "a", "{\"amount\":4}", 5500)
                 .pipe("in", "a", "{\"amount\":8}", 30000)
-                .knownDifference("F14", "the required session store retention (1h here) changes which sessions merge", 10)
+                // With Kafka Streams, the session store retention (1h here) changes which sessions merge (F14)
                 .check();
     }
 
@@ -176,6 +176,25 @@ class WindowParityTest {
                         .toStream(WindowParityTest::windowKey)
                         .to("out", PRODUCED_LONG))
                 .ksml("parity/c27c-session-aggregate-store-without-retention.yaml")
+                .pipe("in", "a", "{\"amount\":1}", 1000)
+                .pipe("in", "a", "{\"amount\":2}", 10000)
+                .pipe("in", "a", "{\"amount\":4}", 5500)
+                .pipe("in", "a", "{\"amount\":8}", 30000)
+                .check();
+    }
+
+    @Test
+    void c27dSessionAggregateWithoutStore() {
+        ParityCase.of("C27d", "session window aggregate without a KSML store: Kafka Streams builds the store")
+                .input("in").output("out", Format.STRING, Format.LONG)
+                .reference(builder -> builder.stream("in", CONSUMED)
+                        .groupByKey(GROUPED)
+                        .windowedBy(SessionWindows.ofInactivityGapAndGrace(Duration.ofSeconds(5), Duration.ZERO))
+                        .aggregate(() -> 0L, (k, v, agg) -> agg + Json.num(v, "amount"), (k, a1, a2) -> a1 + a2,
+                                Materialized.with(Serdes.String(), Serdes.Long()))
+                        .toStream(WindowParityTest::windowKey)
+                        .to("out", PRODUCED_LONG))
+                .ksml("parity/c27d-session-aggregate-without-store.yaml")
                 .pipe("in", "a", "{\"amount\":1}", 1000)
                 .pipe("in", "a", "{\"amount\":2}", 10000)
                 .pipe("in", "a", "{\"amount\":4}", 5500)

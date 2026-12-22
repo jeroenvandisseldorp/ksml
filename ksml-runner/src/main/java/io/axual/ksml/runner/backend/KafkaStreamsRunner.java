@@ -49,6 +49,9 @@ import io.stoatflow.core.config.DslStoreFormat;
 import io.stoatflow.core.config.KafkaClientConfigResolverKt;
 import io.stoatflow.core.config.ProcessingGuarantee;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.CommonClientConfigs;
 import lombok.Builder;
 import lombok.Getter;
@@ -63,6 +66,7 @@ import io.stoatflow.core.CloseOptions;
 import io.stoatflow.core.topology.StreamsBuilder;
 import io.stoatflow.core.config.StreamsConfig;
 import io.stoatflow.core.topology.Topology;
+import io.stoatflow.core.config.ProcessorApiKeyAffinity;
 import io.stoatflow.core.config.TopologyConfig;
 import io.stoatflow.core.topology.TopologyDescription;
 import io.stoatflow.core.topology.Materialized;
@@ -77,6 +81,7 @@ import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeSet;
@@ -202,6 +207,9 @@ public class KafkaStreamsRunner implements Runner, AutoCloseable {
             checkKsml1StoreState(streamsConfig, applicationId, topologyGenerator.upgradeCheckedStores(), topologyGenerator.userStateStores(), topologyGenerator.sharedJoinStores(), topologyGenerator.upgradeTopologyNames(),
                     config.allowUnusedKsml1State(), () -> listTopics(streamsConfig, adminFactory));
             ProtobufKsml1StateCheck.check(topologyGenerator.protobufInternalTopics(), () -> createConsumer(streamsConfig));
+            final var applicationDirectory = streamsConfig.getStateDir().resolve(applicationId);
+            ProtobufDescriptorTopicCheck.check(applicationId, topologyGenerator.protobufState(), () -> createDescriptorTopic(streamsConfig),
+                    store -> StoreUpgrade.hasLocalData(applicationDirectory, store));
         } catch (RuntimeException e) {
             topologyGenerator.close();
             throw e;
@@ -337,8 +345,12 @@ public class KafkaStreamsRunner implements Runner, AutoCloseable {
      * @return the admin client
      */
     static Admin createAdmin(StreamsConfig streamsConfig) {
+        return createAdmin(streamsConfig, streamsConfig.getApplicationId() + "-ksml-upgrade-check");
+    }
+
+    private static Admin createAdmin(StreamsConfig streamsConfig, String clientId) {
         final var adminConfig = new HashMap<>(KafkaClientConfigResolverKt.resolveAdminConfig(streamsConfig, Map.of()));
-        adminConfig.put(CommonClientConfigs.CLIENT_ID_CONFIG, streamsConfig.getApplicationId() + "-ksml-upgrade-check");
+        adminConfig.put(CommonClientConfigs.CLIENT_ID_CONFIG, clientId);
         return streamsConfig.getKafkaClientSupplier().getAdmin(adminConfig);
     }
 
@@ -350,6 +362,10 @@ public class KafkaStreamsRunner implements Runner, AutoCloseable {
      * @return the consumer
      */
     static Consumer<byte[], byte[]> createConsumer(StreamsConfig streamsConfig) {
+        return createConsumer(streamsConfig, streamsConfig.getApplicationId() + "-ksml-protobuf-check");
+    }
+
+    private static Consumer<byte[], byte[]> createConsumer(StreamsConfig streamsConfig, String clientId) {
         // The same layers as StoatFlow's restore consumer, whose resolver is not public
         final var consumerConfig = new HashMap<String, Object>();
         consumerConfig.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, streamsConfig.getBootstrapServers());
@@ -360,8 +376,47 @@ public class KafkaStreamsRunner implements Runner, AutoCloseable {
         consumerConfig.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         consumerConfig.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
         consumerConfig.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
-        consumerConfig.put(CommonClientConfigs.CLIENT_ID_CONFIG, streamsConfig.getApplicationId() + "-ksml-protobuf-check");
+        consumerConfig.put(CommonClientConfigs.CLIENT_ID_CONFIG, clientId);
         return streamsConfig.getKafkaClientSupplier().getRestoreConsumer(consumerConfig);
+    }
+
+    /**
+     * Creates the Kafka side of the Protobuf descriptor check, with the client supplier and the settings that Kafka
+     * Streams uses: the same security settings and topic pattern, and for a new topic the replication factor and the
+     * {@code topic.} settings of internal topics.
+     *
+     * @param streamsConfig the validated Kafka Streams configuration
+     * @return the Kafka side of the check
+     */
+    static ProtobufDescriptorTopicCheck.DescriptorTopic createDescriptorTopic(StreamsConfig streamsConfig) {
+        final var clientId = streamsConfig.getApplicationId() + "-ksml-descriptor-check";
+        return new KafkaDescriptorTopic(
+                () -> createAdmin(streamsConfig, clientId),
+                () -> createConsumer(streamsConfig, clientId),
+                () -> createProducer(streamsConfig, clientId),
+                descriptorTopicSettings(streamsConfig), KafkaDescriptorTopic.TIME_LIMIT);
+    }
+
+    // Not transactional, so it can not fence the producer of the running application
+    private static Producer<byte[], byte[]> createProducer(StreamsConfig streamsConfig, String clientId) {
+        final var producerConfig = new HashMap<>(KafkaClientConfigResolverKt.resolveProducerConfig(streamsConfig, false));
+        producerConfig.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class);
+        producerConfig.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class);
+        producerConfig.put(CommonClientConfigs.CLIENT_ID_CONFIG, clientId);
+        return streamsConfig.getKafkaClientSupplier().getProducer(producerConfig);
+    }
+
+    /**
+     * The settings of a new descriptor topic: the replication factor of internal topics, or the broker default for
+     * {@code -1}, and the {@code topic.} settings without their prefix.
+     *
+     * @param streamsConfig the validated Kafka Streams configuration
+     * @return the settings
+     */
+    static KafkaDescriptorTopic.TopicSettings descriptorTopicSettings(StreamsConfig streamsConfig) {
+        final var replicationFactor = streamsConfig.getChangelogReplicationFactor();
+        return new KafkaDescriptorTopic.TopicSettings(
+                replicationFactor > 0 ? Optional.of(replicationFactor) : Optional.empty(), Map.copyOf(streamsConfig.getChangelogTopicConfigs()));
     }
 
     /**
@@ -514,7 +569,9 @@ public class KafkaStreamsRunner implements Runner, AutoCloseable {
      */
     Map<String, Object> getStreamsConfig(Map<String, String> initialConfigs, String storageDirectory, ApplicationServerConfig appServer) {
         final Map<String, Object> result = initialConfigs != null ? new HashMap<>(initialConfigs) : new HashMap<>();
-        // Set default value if not explicitly configured
+        // Steps with stores after a key change then run in the lane of the new key. Without this, StoatFlow does not
+        // start such a pipeline, because an update of the store could get lost
+        result.putIfAbsent("stoatflow.topology.processor-api-key-affinity", ProcessorApiKeyAffinity.PRESUMED.name());
 
         // KSML handles these errors as set in ksml.errorHandling, so these values replace any in the kafka config
         for (final var handlerConfig : List.of(StreamsConfig.DESERIALIZATION_EXCEPTION_HANDLER_CLASS_CONFIG,

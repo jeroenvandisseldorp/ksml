@@ -40,17 +40,17 @@ public record NotationDefinition(
         String type,
 
         @JsonSchema(yamlName = KSMLTestDSL.Notations.WIRE_FORMAT,
-                description = "Only for apicurio_protobuf: the wire format of the records. This version accepts only apicurio",
+                description = "Only for apicurio_protobuf: the wire format of the records, apicurio (default) or confluent. With confluent, KSML reads and writes message indexes after the schema id, as the Confluent clients do",
                 defaultValue = "apicurio", allowedValues = {"apicurio", "confluent"})
         String wireFormat,
 
         @JsonSchema(yamlName = KSMLTestDSL.Notations.EXTRA_FIELDS,
-                description = "What to do with fields that are not in the schema. This version accepts only fail",
+                description = "What to do with fields that the target message does not have, fail or drop",
                 defaultValue = "fail", allowedValues = {"fail", "drop"})
         String extraFields,
 
         @JsonSchema(yamlName = KSMLTestDSL.Notations.WRITER_SCHEMA_CHECK,
-                description = "What to do when the writer schema of a record does not match the schema of the definition. This version accepts only fail",
+                description = "What to do when the writer schema of a record can not be read exactly with the schema of the definition, fail or warn",
                 defaultValue = "fail", allowedValues = {"fail", "warn"})
         String writerSchemaCheck
 ) {

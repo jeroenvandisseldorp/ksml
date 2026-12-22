@@ -43,6 +43,7 @@ import io.axual.ksml.data.object.DataObject;
 import io.axual.ksml.data.object.DataString;
 import io.axual.ksml.data.object.DataStruct;
 import io.axual.ksml.data.object.DataTuple;
+import io.axual.ksml.data.object.DataUInt64;
 import io.axual.ksml.data.schema.DataSchema;
 import io.axual.ksml.data.schema.StructSchema;
 import io.axual.ksml.data.type.DataType;
@@ -51,6 +52,7 @@ import io.axual.ksml.data.type.MapType;
 import io.axual.ksml.data.type.StructType;
 import io.axual.ksml.data.type.TupleType;
 import io.axual.ksml.data.type.UnionType;
+import io.axual.ksml.data.util.HiddenKeys;
 import io.axual.ksml.data.mapper.DataObjectConverter;
 import io.axual.ksml.execution.ExecutionContext;
 import io.axual.ksml.notation.MockNotation;
@@ -73,6 +75,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -239,23 +242,59 @@ class PythonDataObjectMapperTest {
         assertThat(((DataBytes) result).value()).containsExactly(1, 2, 3, -1);
     }
 
-    @Test
-    @DisplayName("toDataObject - Bytes: Python int outside the byte range fails loudly")
-    void toDataObjectBytes_outOfRangeFailsLoudly() {
-        // 300 does not fit in [-128, 255]; previously this silently truncated to (byte) 44.
-        Value val = context.eval("python", "[1, 2, 300]");
+    @ParameterizedTest
+    @ValueSource(strings = {"[1, 2, 300]", "[1, 256]", "[-1]", "[1.0]", "[True]", "['a']"})
+    @DisplayName("toDataObject - Bytes: a list item that is not a number from 0 to 255 fails")
+    void toDataObjectBytes_itemThatIsNoByteFails(String list) {
+        Value val = context.eval("python", list);
         assertThatCode(() -> mapper.toDataObject(DataBytes.DATATYPE, val))
                 .isInstanceOf(DataException.class)
-                .hasMessageContaining("does not fit");
+                .hasMessageContaining("is not a byte");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"b'\\x00\\x7f\\x80\\xff'", "bytearray(b'\\x00\\x7f\\x80\\xff')", "memoryview(b'\\x00\\x7f\\x80\\xff')"})
+    @DisplayName("toDataObject - Bytes: Python bytes, bytearray and memoryview are read through their buffer")
+    void toDataObjectBytes_fromBuffer(String bytes) {
+        final var val = context.eval("python", bytes);
+        assertThat(mapper.toDataObject(DataBytes.DATATYPE, val)).isEqualTo(new DataBytes(new byte[]{0, 127, -128, -1}));
+        assertThat(mapper.toDataObject(val)).isEqualTo(new DataBytes(new byte[]{0, 127, -128, -1}));
     }
 
     @Test
-    @DisplayName("toDataObject - Bytes: accepts both signed (-128..127) and unsigned (0..255) values")
-    void toDataObjectBytes_acceptsSignedAndUnsignedRange() {
-        Value val = context.eval("python", "[-128, -1, 0, 127, 128, 255]");
-        DataObject result = mapper.toDataObject(DataBytes.DATATYPE, val);
-        assertThat(((DataBytes) result).value())
-                .containsExactly((byte) -128, (byte) -1, (byte) 0, (byte) 127, (byte) -128, (byte) -1);
+    @DisplayName("toDataObject - Bytes inside a dict are read as bytes, ints as Integer or Long, floats as Double")
+    void toDataObjectBytesInsideADict() {
+        final var val = context.eval("python", "{'b': b'ab', 'l': [b'c'], 'i': 5, 'big': 2**40, 'f': 1.5, 'd': {'n': 7}}");
+        final var result = (DataStruct) mapper.toDataObject(val);
+        assertThat(result.get("b")).isEqualTo(new DataBytes(new byte[]{97, 98}));
+        assertThat(((DataList) result.get("l")).get(0)).isEqualTo(new DataBytes(new byte[]{99}));
+        assertThat(result.get("i")).isEqualTo(new DataInteger(5));
+        assertThat(result.get("big")).isEqualTo(new DataLong(1L << 40));
+        assertThat(result.get("f")).isEqualTo(new DataDouble(1.5));
+        assertThat(((DataStruct) result.get("d")).get("n")).isEqualTo(new DataInteger(7));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{'obj': Foo()}", "{'tags': {'x', 'y'}}", "{'at': datetime.datetime(2026, 12, 14)}", "{'l': [Foo()]}"})
+    @DisplayName("toDataObject - An object, a set or a datetime inside a dict or list fails with its Python type")
+    void toDataObjectFailsOnValuesWithoutADataType(String python) {
+        context.eval("python", "import datetime\nclass Foo:\n    def __init__(self):\n        self.x = 1\n    def total(self):\n        return self.x\n");
+        final var val = context.eval("python", python);
+        assertThatCode(() -> mapper.toDataObject(val))
+                .isInstanceOf(DataException.class)
+                .hasMessageContaining("Can not convert Python value of type")
+                .hasMessageContaining("vars(obj)");
+    }
+
+    @Test
+    @DisplayName("toDataObject - Dict keys that are not strings become text, a None key becomes null")
+    void toDataObjectTurnsKeysIntoText() {
+        final var val = context.eval("python", "{(1, 2): 'a', None: 'b', 3: 'c', 'd': (4, 5)}");
+        final var result = (DataStruct) mapper.toDataObject(val);
+        assertThat(result.get("[1, 2]")).isEqualTo(new DataString("a"));
+        assertThat(result.get("null")).isEqualTo(new DataString("b"));
+        assertThat(result.get("3")).isEqualTo(new DataString("c"));
+        assertThat(((DataList) result.get("d")).get(1)).isEqualTo(new DataInteger(5));
     }
 
     @Test
@@ -394,33 +433,58 @@ class PythonDataObjectMapperTest {
     }
 
     @Test
-    @DisplayName("fromDataObject - DataBytes (special unsigned short list)")
+    @DisplayName("fromDataObject - DataBytes become Python bytes, also inside a dict and a list")
     void fromDataObjectBytes() {
-        byte[] bytes = {1, 2, -1}; // -1 byte is 255 unsigned
-        final var dataBytes = new DataBytes(bytes);
-        final var result = mapper.fromDataObject(dataBytes);
-        assertThat(result.hasArrayElements()
-                || (result.isHostObject() && result.asHostObject() instanceof List)
-                || (result.isProxyObject() && result.asProxyObject() instanceof ProxyArray)).isTrue();
+        final var check = context.eval("python", "lambda v: type(v).__name__ == 'bytes' and v == b'\\x01\\x02\\xff'");
+        final var bytes = new DataBytes(new byte[]{1, 2, -1});
+        assertThat(check.execute(mapper.fromDataObject(bytes)).asBoolean()).isTrue();
+        final var struct = new DataStruct();
+        struct.put("b", bytes);
+        final var list = new DataList(DataBytes.DATATYPE);
+        list.add(bytes);
+        struct.put("l", list);
+        final var nested = context.eval("python", "lambda v: (type(v['b']).__name__, type(v['l'][0]).__name__, v['b'].decode('latin-1'))")
+                .execute(mapper.fromDataObject(struct));
+        assertThat(nested.getArrayElement(0).asString()).isEqualTo("bytes");
+        assertThat(nested.getArrayElement(1).asString()).isEqualTo("bytes");
+        assertThat(nested.getArrayElement(2).asString()).isEqualTo("\u0001\u0002\u00ff");
+    }
 
-        final List<Short> list = new ArrayList<>();
-        if (result.hasArrayElements()) {
-            for (int i = 0; i < result.getArraySize(); i++) {
-                list.add(result.getArrayElement(i).asShort());
-            }
-        } else if (result.isProxyObject() && result.asProxyObject() instanceof ProxyArray pa) {
-            for (int index = 0; index < pa.getSize(); index++) {
-                final var element = pa.get(index);
-                list.add(element instanceof Value value ? value.asShort() : null);
-            }
-        } else {
-            list.addAll(result.asHostObject());
-        }
+    @Test
+    @DisplayName("fromDataObject - unknown Protobuf fields become Python bytes, also in a nested message")
+    void fromDataObjectUnknownFieldsAreBytes() {
+        HiddenKeys.register(PROTOBUF_ID, "test.Order");
+        final var nested = protobufStruct();
+        final var struct = protobufStruct();
+        struct.put("nested", nested);
+        final var result = mapper.fromDataObject(struct);
+        final var typeNames = context.eval("python", "lambda v: (type(v['@unknown']).__name__, type(v['nested']['@unknown']).__name__)")
+                .execute(result);
+        assertThat(typeNames.getArrayElement(0).asString()).isEqualTo("bytes");
+        assertThat(typeNames.getArrayElement(1).asString()).isEqualTo("bytes");
+    }
 
-        assertThat(list).hasSize(3);
-        assertThat(list.get(0)).isEqualTo((short) 1);
-        assertThat(list.get(1)).isEqualTo((short) 2);
-        assertThat(list.get(2)).isEqualTo((short) 255);
+    @Test
+    @DisplayName("fromDataObject - a field @unknown of data that is not Protobuf stays as it is")
+    void fromDataObjectForeignUnknownFieldStays() {
+        final var struct = new DataStruct();
+        struct.put("@unknown", new DataString("hello"));
+        struct.put("nested", new DataStruct());
+        ((DataStruct) struct.get("nested")).put("@unknown", new DataInteger(5));
+        final var result = mapper.fromDataObject(struct);
+        final var values = context.eval("python", "lambda v: (v['@unknown'], v['nested']['@unknown'])").execute(result);
+        assertThat(values.getArrayElement(0).asString()).isEqualTo("hello");
+        assertThat(values.getArrayElement(1).asInt()).isEqualTo(5);
+    }
+
+    private static final long PROTOBUF_ID = 4821750936114201957L;
+
+    private static DataStruct protobufStruct() {
+        final var struct = new DataStruct();
+        struct.put("id", new DataString("o1"));
+        struct.put(HiddenKeys.DESCRIPTOR, new DataLong(PROTOBUF_ID));
+        struct.put(HiddenKeys.UNKNOWN, new DataBytes(new byte[]{26, 3, 119, 101, 98}));
+        return struct;
     }
 
     @Test
@@ -619,5 +683,27 @@ class PythonDataObjectMapperTest {
         assertThat(converted).isEqualTo(result);
         ((DataStruct) result).forEach((field, value) ->
                 assertThat(((DataStruct) converted).get(field).type()).as(field).isEqualTo(value.type()));
+    }
+
+    @Test
+    @DisplayName("A uint64 value above 2^63 - 1 is a positive int in Python and comes back the same")
+    void uint64RoundTrip() {
+        final var max = new BigInteger("18446744073709551615");
+        final var python = mapper.fromDataObject(new DataUInt64(-1L));
+        assertThat(python.fitsInBigInteger()).isTrue();
+        assertThat(python.asBigInteger()).isEqualTo(max);
+
+        assertThat(mapper.toDataObject(null, context.eval("python", "2**64 - 1"))).isEqualTo(new DataUInt64(-1L));
+        assertThat(mapper.toDataObject(null, context.eval("python", "[2**63]")))
+                .isEqualTo(DataList.of(new DataUInt64(Long.MIN_VALUE)));
+        assertThat(mapper.toDataObject(null, context.eval("python", "-1"))).isEqualTo(new DataLong(-1L));
+    }
+
+    @Test
+    @DisplayName("A Python int above 2^64 - 1 fails")
+    void pythonIntAboveUint64Fails() {
+        final var tooLarge = context.eval("python", "2**64");
+        assertThatCode(() -> mapper.toDataObject(null, tooLarge))
+                .hasMessageContaining("does not fit in a long or an unsigned 64-bit number");
     }
 }

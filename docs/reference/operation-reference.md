@@ -387,9 +387,22 @@ Converts the value to a different data format.
 
 Grouping and partitioning operations organize data by keys and control how records are distributed across partitions, preparing data for aggregation or improving processing parallelism.
 
+### Repartition topics after a key change
+
+A `groupByKey` or a join after a key change needs a repartition topic, so that all records with the same new key are in the same partition. With `topology.optimization: all`, the default of the KSML runner, Kafka Streams handles this as follows:
+
+- All `groupByKey` and join steps after one key change share a single repartition topic, so each record is written once.
+- The repartition topic comes directly after the key change. Steps between the key change and the `groupByKey` or join, such as `filter`, `peek` or a step with a store, run after the repartition topic, on records partitioned by the new key. The next point is an exception.
+- When a `convertValue`, or a `transformValue` or `flatMapValues` without stores, is between the key change and the `groupByKey` or join, Kafka Streams does not move the repartition topic: it stays directly before the `groupByKey` or join, all steps before it stay before it, and it is not shared.
+- A `transformValue` or `flatMapValues` with stores runs after the repartition topic. When it changes the value type, the application stops with a `ClassCastException` on the topic, as in Kafka Streams. Add a [`repartition`](#repartition) step before it.
+
+Turning on `topology.optimization: all` for an existing application changes its topology in this way. Kafka Streams requires a stop and an application reset for that change ([Optimizing Kafka Streams topologies](https://docs.confluent.io/platform/current/streams/developer-guide/optimizing-streams.html)), because records can be left in the repartition topics that are no longer read, and the state of moved steps is in other partitions.
+
+The key operations are `selectKey`, `transformKey`, `mapKey`, `map`, `flatMap` and their long names. With `topology.optimization: all`, a key operation whose function uses stores gets a pass-through step named `<step>-key` after it, so that Kafka Streams sees the key change. A `punctuate` step is not a key operation, see [`punctuate`](#punctuate).
+
 ### `groupBy`
 
-Groups records by a new key derived from the record.
+Groups records by a new key derived from the record. On a stream, KSML first removes the schema id headers that the record got from the input record, see [Upgrading to 2.0.0](../migration-to-2.0.0.md#schema-id-headers-of-the-input-are-not-written).
 
 #### Parameters
 
@@ -416,7 +429,7 @@ in Kafka Streams.
 
 ### `groupByKey`
 
-Groups records by their existing key for subsequent aggregation operations.
+Groups records by their existing key for subsequent aggregation operations. KSML first removes the schema id headers that the record got from the input record, see [Upgrading to 2.0.0](../migration-to-2.0.0.md#schema-id-headers-of-the-input-are-not-written).
 
 #### Parameters
 
@@ -436,7 +449,7 @@ A record with a `null` key is skipped by the next `count`, `reduce` or `aggregat
 
 ### `repartition`
 
-Redistributes records across partitions, optionally using custom partitioning logic. This operation allows you to control data distribution for performance optimization or to meet specific processing requirements.
+Redistributes records across partitions, optionally using custom partitioning logic. This operation allows you to control data distribution for performance optimization or to meet specific processing requirements. KSML first removes the schema id headers that the record got from the input record, see [Upgrading to 2.0.0](../migration-to-2.0.0.md#schema-id-headers-of-the-input-are-not-written).
 
 Records with a `null` key are dropped without a log line, as in Kafka Streams.
 
@@ -524,18 +537,27 @@ Aggregates records by key using a custom aggregation function.
 | Parameter     | Type   | Required                     | Description                                                                                                                             |
 |---------------|--------|------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
 | `initializer` | Object | Yes                          | Specifies the initial value for the aggregation                                                                                         |
-| `aggregator`  | Object | Yes, except after `cogroup`  | Specifies how to combine the current record with the aggregate. Not used after `cogroup`, because each `cogroup` has its own aggregator |
-| `store`       | Object | Yes                          | The state store that keeps the aggregation result                                                                                       |
+| `aggregator`  | Object | Yes, except after `cogroup` or `groupBy` on a table | Specifies how to combine the current record with the aggregate. Not used after `cogroup`, because each `cogroup` has its own aggregator |
+| `adder`       | Object | Only after `groupBy` on a table | Specifies how to add the new value of a record to the aggregate                                                                      |
+| `subtractor`  | Object | Only after `groupBy` on a table | Specifies how to remove the old value of a record from the aggregate                                                                 |
+| `store`       | Object | No                           | The state store that keeps the aggregation result. Without it, Kafka Streams builds the store, named after the operation                |
 | `merger`      | Object | Only after `windowBySession` | Specifies how to combine two session results when sessions merge                                                                        |
 
-The `initializer`, `aggregator` and `merger` can be defined using:
+The `initializer`, `aggregator`, `adder`, `subtractor` and `merger` can be defined using:
 
 - `expression`: A simple expression
 - `code`: A Python code block
 
-A record with a `null` key or a `null` value (a tombstone) is skipped, like in Kafka Streams: the `aggregator` is not
-called for it. An `aggregator` that returns `None` deletes the key from the store. See
+After `groupBy` on a stream, a record with a `null` key or a `null` value (a tombstone) is skipped, like in Kafka
+Streams: the `aggregator` is not called for it. An `aggregator` that returns `None` deletes the key from the store. See
 [Tombstones and `None`](function-reference.md#tombstones-and-none).
+
+After `groupBy` on a table, a record can change or be deleted, so the aggregate needs an `adder` and a `subtractor`
+instead of an `aggregator`. When a record changes, the `subtractor` removes its old value from the old group, and the
+`adder` adds its new value to the new group. When a record is deleted, only the `subtractor` is called. Both get the
+key, the value (with the value type that the `groupBy` mapper returns) and the aggregate. A `subtractor` that returns
+`None` deletes the key from the store and sends a tombstone. The next `adder` for that key starts again from the
+`initializer`. See [Aggregating a table](../tutorials/intermediate/aggregations.md#aggregating-a-table).
 
 #### Example
 
@@ -607,17 +629,22 @@ Combines records with the same key using a reducer function.
 
 #### Parameters
 
-| Parameter | Type   | Required | Description                         |
-|-----------|--------|----------|-------------------------------------|
-| `reducer` | Object | Yes      | Specifies how to combine two values |
+| Parameter    | Type   | Required                        | Description                                           |
+|--------------|--------|---------------------------------|-------------------------------------------------------|
+| `reducer`    | Object | Yes, except after `groupBy` on a table | Specifies how to combine two values            |
+| `adder`      | Object | Only after `groupBy` on a table | Specifies how to add the new value of a record to the result |
+| `subtractor` | Object | Only after `groupBy` on a table | Specifies how to remove the old value of a record from the result |
 
-The `reducer` can be defined using:
+The `reducer`, `adder` and `subtractor` can be defined using:
 
 - `expression`: A simple expression
 - `code`: A Python code block
 
-A record with a `null` key or a `null` value (a tombstone) is skipped, like in Kafka Streams: the `reducer` is not
-called for it. A `reducer` that returns `None` deletes the key from the store. See
+After `groupBy` on a table, `reduce` uses an `adder` and a `subtractor` instead of a `reducer`, in the same way as
+[`aggregate`](#aggregate). Both get the current result as `value1`. The `adder` gets the new value as `value2`, and the `subtractor` gets the old value.
+
+After `groupBy` on a stream, a record with a `null` key or a `null` value (a tombstone) is skipped, like in Kafka
+Streams: the `reducer` is not called for it. A `reducer` that returns `None` deletes the key from the store. See
 [Tombstones and `None`](function-reference.md#tombstones-and-none).
 
 #### Example
@@ -660,7 +687,7 @@ A `valueJoiner` that returns `None` gives a tombstone. See [Tombstones and `None
 
 ### `join`
 
-Performs an inner join with a stream, table or global table.
+Performs an inner join with a stream, table or global table. When the input is a stream and the join is with a stream or table, KSML first removes the schema id headers that the records got from their input records, see [Upgrading to 2.0.0](../migration-to-2.0.0.md#schema-id-headers-of-the-input-are-not-written).
 
 #### Parameters
 
@@ -673,6 +700,8 @@ Performs an inner join with a stream, table or global table.
 | `valueJoiner`    | Object   | Yes      | Function that defines how to combine values from both sides          |
 | `timeDifference` | Duration | No       | The time difference for the join window (for stream-stream joins)    |
 | `grace`          | Duration | No       | Grace period for late-arriving data (for stream-stream joins)        |
+| `thisStore`      | Object   | No       | Window store for the records of this stream (for stream-stream joins). Without it, Kafka Streams builds the store, named after the operation |
+| `otherStore`     | Object   | No       | Window store for the records of the other stream (for stream-stream joins). Without it, Kafka Streams builds the store, named after `thisStore` when that is declared, or else after the operation |
 | `foreignKeyExtractor` | Object | No  | Gets the key of `table` from a record (value, optionally key) of the input. Only when the input is a table |
 | `partitioner`    | String   | No       | Only with `foreignKeyExtractor`, ignored in other joins: partitions by the key of the input table. Gets no value |
 | `otherPartitioner` | String | No       | Only with `foreignKeyExtractor`, ignored in other joins: partitions by the key of the join table. Gets no value |
@@ -691,7 +720,7 @@ Performs an inner join with a stream, table or global table.
 
 ### `leftJoin`
 
-Performs a left join with a stream, table or global table.
+Performs a left join with a stream, table or global table. When the input is a stream and the join is with a stream or table, KSML first removes the schema id headers that the records got from their input records, see [Upgrading to 2.0.0](../migration-to-2.0.0.md#schema-id-headers-of-the-input-are-not-written).
 
 #### Parameters
 
@@ -704,6 +733,8 @@ Performs a left join with a stream, table or global table.
 | `valueJoiner`    | Object   | Yes      | Function that defines how to combine values from both sides          |
 | `timeDifference` | Duration | No       | The time difference for the join window (for stream-stream joins)    |
 | `grace`          | Duration | No       | Grace period for late-arriving data (for stream-stream joins)        |
+| `thisStore`      | Object   | No       | Window store for the records of this stream (for stream-stream joins). Without it, Kafka Streams builds the store, named after the operation |
+| `otherStore`     | Object   | No       | Window store for the records of the other stream (for stream-stream joins). Without it, Kafka Streams builds the store, named after `thisStore` when that is declared, or else after the operation |
 | `foreignKeyExtractor` | Object | No  | Gets the key of `table` from a record (value, optionally key) of the input. Only when the input is a table |
 | `partitioner`    | String   | No       | Only with `foreignKeyExtractor`, ignored in other joins: partitions by the key of the input table. Gets no value |
 | `otherPartitioner` | String | No       | Only with `foreignKeyExtractor`, ignored in other joins: partitions by the key of the join table. Gets no value, and can get `None` as key, for example when a record of the input table is deleted |
@@ -779,7 +810,7 @@ Both streams flow through the unified pipeline after merging, demonstrating how 
 
 ### `outerJoin`
 
-Performs an outer join with a stream or table.
+Performs an outer join with a stream or table. When the input is a stream, KSML first removes the schema id headers that the records got from their input records, see [Upgrading to 2.0.0](../migration-to-2.0.0.md#schema-id-headers-of-the-input-are-not-written).
 
 #### Parameters
 
@@ -790,6 +821,8 @@ Performs an outer join with a stream or table.
 | `valueJoiner`    | Object   | Yes      | Function that defines how to combine values from both sides          |
 | `timeDifference` | Duration | No       | The time difference for the join window (for stream-stream joins)    |
 | `grace`          | Duration | No       | Grace period for late-arriving data (for stream-stream joins)        |
+| `thisStore`      | Object   | No       | Window store for the records of this stream (for stream-stream joins). Without it, Kafka Streams builds the store, named after the operation |
+| `otherStore`     | Object   | No       | Window store for the records of the other stream (for stream-stream joins). Without it, Kafka Streams builds the store, named after `thisStore` when that is declared, or else after the operation |
 
 *Use exactly one of `stream` or `table`.
 
@@ -858,7 +891,7 @@ Output operations represent the end of a processing pipeline, sending records to
 
 ### `to`
 
-Sends records to a specific Kafka topic.
+Sends records to a specific Kafka topic. Before the write, KSML removes the schema id headers that the record got from the input record, see [Upgrading to 2.0.0](../migration-to-2.0.0.md#schema-id-headers-of-the-input-are-not-written).
 
 #### Parameters
 
@@ -891,7 +924,7 @@ Sends records to a specific Kafka topic.
 
 ### `toTopicNameExtractor`
 
-Sends records to topics determined dynamically based on the record content. This operation enables content-based routing, allowing you to distribute messages to different topics based on their attributes, priorities, or business logic.
+Sends records to topics determined dynamically based on the record content. This operation enables content-based routing, allowing you to distribute messages to different topics based on their attributes, priorities, or business logic. Before the write, KSML removes the schema id headers that the record got from the input record, see [Upgrading to 2.0.0](../migration-to-2.0.0.md#schema-id-headers-of-the-input-are-not-written).
 
 #### Parameters
 
@@ -1074,6 +1107,9 @@ stream.
 Kafka Streams schedules the punctuator once for each stream task. With an input topic of 3 partitions, it runs in
 each of the 3 tasks, each with that task's stores.
 
+Kafka Streams does not know which keys a punctuator forwards. When it forwards records with another key and a
+`groupByKey` or join follows, add a [`repartition`](#repartition) step after `punctuate`.
+
 #### Forwarding records
 
 `context.forward(key, value)` sends a record to the next operation, or, when `punctuate` is the last operation, to
@@ -1217,23 +1253,29 @@ KSML operations are YAML-based wrappers around Kafka Streams topology operations
 ### Direct Mappings
 
 #### Stateless Transformation Operations
-| KSML Operation | Kafka Streams Method | Purpose |
-|---|---|---|
-| filter | `KStream.processValues()` / `KTable.filter()` | Filter records based on conditions |
-| filterNot | `KStream.processValues()` / `KTable.filterNot()` | Filter out matching records |
-| flatMap | `KStream.process()` | Transform one record to multiple records |
-| map | `KStream.process()` | Transform both key and value |
-| mapKey | `KStream.process()` | Transform only the key |
-| mapValues | `KStream.processValues()` / `KTable.transformValues()` | Transform only the value |
-| selectKey | `KStream.process()` | Select new key from record content |
-| transformKey | `KStream.process()` | Transform key using custom function |
-| transformValue | `KStream.processValues()` | Transform value using custom function |
+
+The Kafka Streams method depends on whether the function of the step uses state stores.
+
+| KSML Operation | Without stores | With stores | Purpose |
+|---|---|---|---|
+| filter | `KStream.processValues()` / `KTable.filter()` | `KStream.processValues()` / `KTable.filter()` | Filter records based on conditions |
+| filterNot | `KStream.processValues()` / `KTable.filterNot()` | `KStream.processValues()` / `KTable.filterNot()` | Filter out matching records |
+| flatMap | `KStream.flatMap()` | `KStream.process()` | Transform one record to multiple records |
+| flatMapValues | `KStream.flatMapValues()` | `KStream.processValues()` | Transform one value to multiple values |
+| map | `KStream.map()` | `KStream.process()` | Transform both key and value |
+| mapKey | `KStream.selectKey()` | `KStream.process()` | Transform only the key |
+| mapValues | `KStream.mapValues()` / `KTable.transformValues()` | `KStream.processValues()` / `KTable.transformValues()` | Transform only the value |
+| selectKey | `KStream.selectKey()` | `KStream.process()` | Select new key from record content |
+| transformKey | `KStream.selectKey()` | `KStream.process()` | Transform key using custom function |
+| transformValue | `KStream.mapValues()` / `KTable.transformValues()` | `KStream.processValues()` / `KTable.transformValues()` | Transform value using custom function |
+
+With `topology.optimization: all`, a key operation with stores also gets a pass-through `KStream.selectKey()` step named `<step>-key`, so that Kafka Streams sees the key change. See [Repartition topics after a key change](#repartition-topics-after-a-key-change).
 
 #### Format Conversion Operations
 | KSML Operation | Kafka Streams Method | Purpose |
 |---|---|---|
-| convertKey | `KStream.processValues()` | Convert key data format |
-| convertValue | `KStream.processValues()` | Convert value data format |
+| convertKey | `KStream.selectKey()` | Convert key data format |
+| convertValue | `KStream.mapValues()` | Convert value data format |
 
 #### Grouping & Partitioning Operations
 | KSML Operation | Kafka Streams Method | Purpose |

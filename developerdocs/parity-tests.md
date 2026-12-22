@@ -16,8 +16,8 @@ Issues, pull requests and the reports name cases and findings by short codes:
 
 | Code | Meaning | List |
 |---|---|---|
-| `C01` to `C53` | A parity case. The code is the first argument of `ParityCase.of("C12", ...)` in a `*ParityTest.java` file | [Cases](#cases) |
-| `F01` to `F27` | A finding: a difference between KSML and Kafka Streams that a case found | [Findings](#findings) |
+| `C01` to `C60` | A parity case. The code is the first argument of `ParityCase.of("C12", ...)` in a `*ParityTest.java` file | [Cases](#cases) |
+| `F01` to `F29` | A finding: a difference between KSML and Kafka Streams that a case found | [Findings](#findings) |
 | `u01` to `u13` | A usability probe: a definition with a typical mistake, to see what KSML reports | `UsabilityProbeParityTest.java` |
 | Marker | `.knownDifference("Fxx", ...)` on a case: the case is known to differ because of finding `Fxx` | [Known differences](#known-differences) |
 
@@ -153,7 +153,8 @@ mode does not fail a test. When that difference is gone, the report shows
 
 ### Findings
 
-An open finding that has a case has a marker on that case. A fixed finding is guarded by
+An open finding that has a case has a marker on that case. So does a finding with the
+status `On purpose`, a difference that KSML keeps by design. A fixed finding is guarded by
 the cases or tests in the last column.
 
 | Finding | What is or was different | Status | Cases or tests |
@@ -162,16 +163,16 @@ the cases or tests in the last column.
 | F02 | The table-table foreign-key join had its types swapped | Fixed (#734) | C36b, C36d |
 | F03 | A foreign-key join needed the same key type on both tables | Fixed (#734) | C36b, C36d |
 | F04 | `foreignKeyExtractor` was ignored on a stream-table join | Fixed (#734): rejected at startup | `JoinWithTableOperationTest`, `LeftJoinWithTableOperationTest` |
-| F05 | The KTable `aggregate` subtractor has the wrong parameter type | Open | C21, C21b |
+| F05 | The KTable `aggregate` subtractor has the wrong parameter type | Fixed (#804) | C21, C21b |
 | F06 | A store with default options lost its state on a restart | Fixed (#767) | C44a (Docker) |
 | F07 | A global table join threw when the key mapper returned `None` | Fixed (#751) | C34 |
 | F08 | The stream-stream `outerJoin` passes no key to the joiner | Open | C32, C42 |
 | F09 | `toStream` with a `mapper` fails on a windowed table | Open | C24b |
 | F10 | `shutdownWhenFull` is ignored for `suppress` with `until: timeLimit` | Open | C22b |
 | F11 | `cogroup` took only one grouped stream | Fixed (#733) | C17 |
-| F12 | `optimization: all` does not merge repartition topics after a KSML `selectKey` | Open | C41 |
+| F12 | `optimization: all` did not merge repartition topics after a KSML `selectKey`, `map` or `flatMap`, because KSML built them with `process()`, which Kafka Streams does not mark as key-changing | Fixed | C41, C56, C57, C58, C59, C60, `KeyChangeOptimizationTest` |
 | F13 | The shared store of a stream-stream outer join or left join had no changelog by default | Fixed (#767) | C30, `KSMLStreamJoinLoggingTest` |
-| F14 | KSML requires stores that Kafka Streams creates by itself, and a wrong retention changes the result. Since #794 a declared window or session store without `retention` gets the retention of its windows (C27c) | Open | C27, C27c |
+| F14 | KSML requires stores that Kafka Streams creates by itself, and a wrong retention changes the result. Since #794 a declared window or session store without `retention` gets the retention of its windows (C27c). `aggregate` and the stream-stream joins no longer need a store (C27d, C30b). A declared session store with a wrong retention changed the result with Kafka Streams, but not with StoatFlow (C27) | Fixed | C27, C27c, C27d, C30b |
 | F15 | Error messages hide the real reason of a mistake | Partly fixed (#803): parse errors; errors found while building the topology are still open (u05, u06, u08, u10, u13) | u01, u02 |
 | F16 | KSML always materialized a source table, so a KTable filter sent fewer tombstones | Fixed (#795) | C18, C18b, C10b, C36g, C36h |
 | F17 | JSON fields are written in sorted order, not in the order of the Python dict | Open | No case |
@@ -185,6 +186,8 @@ the cases or tests in the last column.
 | F25 | The runner kept running after Kafka Streams failed | Fixed (#750) | `RunnerFailureIT` (no parity case: Docker mode counts a failed app that keeps running as failed too) |
 | F26 | Stores declared in KSML ignored `dsl.store.format: HEADERS` | Fixed (#767) | C49 |
 | F27 | The runner did not close Kafka Streams on SIGTERM, so a static member could not join again | Fixed (#750) | C53 (Docker), `RunnerShutdownIT` |
+| F28 | KSML removes the schema id headers that a record got from its input record (`__value_schema_id`, `apicurio.value.*` and others) before `to`, `toTopicNameExtractor`, repartition topics and stores. Kafka Streams keeps them. Without this, a reader can read the record with the schema of the input record. With optimization `all` it also removes them before a key change, because Kafka Streams moves the removal before a `groupByKey` or join behind the repartition topic | On purpose (#813) | C54, `KSMLSchemaIdHeadersTest`, `KeyChangeOptimizationTest` |
+| F29 | With `optimization: all`, a `transformValue` after `convertKey` crashed on the repartition topic when it changed the value type. KSML built it with `processValues()`, which Kafka Streams does not mark as value-changing ([KAFKA-19668](https://issues.apache.org/jira/browse/KAFKA-19668)), so the optimizer moved it behind the repartition topic | Partly fixed: steps with stores still fail, as in Kafka Streams | C55, `KeyChangeOptimizationTest` |
 
 ## Add a case
 
@@ -272,6 +275,7 @@ Docker mode. Add a new case to this table.
 | C07 | `KStreamStatelessParityTest` | merge keeps the order and the timestamps of both inputs |
 | C08 | `KStreamStatelessParityTest` | split/branch: first match wins, default branch, no default branch |
 | C09 | `KStreamStatelessParityTest` | to(TopicNameExtractor) routes each record to a topic named in the record |
+| C54 | `KStreamStatelessParityTest` | to removes the schema id headers of the input, other headers stay |
 | C09b | `TopologyParityTest` | repartition with numberOfPartitions |
 | C09c | `TopologyParityTest` | repartition without numberOfPartitions or partitioner |
 | C10 | `KStreamStatelessParityTest` | toTable: updates, a tombstone deletes the key |
@@ -301,9 +305,11 @@ Docker mode. Add a new case to this table.
 | C27 | `WindowParityTest` | session window aggregate: a late record merges two sessions |
 | C27b | `WindowParityTest` | session window aggregate, KSML store retention set to gap + grace (the Kafka Streams default) |
 | C27c | `WindowParityTest` | session window aggregate, KSML store with only name and type: retention of the session windows |
+| C27d | `WindowParityTest` | session window aggregate without a KSML store: Kafka Streams builds the store |
 | C28 | `WindowParityTest` | Kafka Streams emitStrategy(onWindowClose) against the KSML workaround with suppress |
 | C29 | `WindowParityTest` | cogroup, then a tumbling window, then aggregate |
 | C30 | `StreamJoinParityTest` | stream-stream join and leftJoin: window edges, a late record, the left-only result comes when the window closes |
+| C30b | `StreamJoinParityTest` | stream-stream join and leftJoin without KSML stores: Kafka Streams builds the stores |
 | C32 | `StreamJoinParityTest` | stream-stream outerJoin, the joiner gets the key |
 | C33 | `StreamJoinParityTest` | stream-table join and leftJoin: table updated and deleted, a null value and a null key on the stream |
 | C34 | `StreamJoinParityTest` | stream-globalTable join and leftJoin: the key mapper returns null, a null value on the stream |
@@ -339,3 +345,9 @@ Docker mode. Add a new case to this table.
 | C50b | `Kafka44ParityTest` | dsl.store.format=HEADERS: stream-stream join and leftJoin, left-only results come from a buffer, headers compared |
 | C52 | `Kafka44ParityTest` | group.protocol=streams: count with a persistent, logged store survives a restart |
 | C53 | `Kafka44ParityTest` | group.protocol=streams with static membership (group.instance.id): count survives a restart |
+| C55 | `TopologyParityTest` | convertKey, then transformValue to another value type, then groupByKey + count: optimization 'all' keeps the value step before the repartition topic |
+| C56 | `TopologyParityTest` | two aggregations on one stream re-keyed with map: optimization 'all' merges the repartition topics |
+| C57 | `TopologyParityTest` | two aggregations on one stream re-keyed with flatMap: optimization 'all' merges the repartition topics |
+| C58 | `TopologyParityTest` | selectKey, then transformValue to another value type, then groupByKey + count: optimization 'all' keeps the value step before the repartition topic |
+| C59 | `TopologyParityTest` | selectKey, then filter, then groupByKey + count: optimization 'all' moves the filter behind the repartition topic |
+| C60 | `TopologyParityTest` | selectKey, then a key operation with a store, then two aggregations: optimization 'all' puts one repartition topic after the second key change. The reference adds a pass-through selectKey by hand, because Kafka Streams can not build this topology without it (KAFKA-19668) |

@@ -44,6 +44,9 @@ public final class InternalTopics {
     private static final String FK_REGISTRATION_SUFFIX = "-subscription-registration-topic";
     private static final List<String> FK_PSEUDO_SUFFIXES = List.of("-pk", "-fk", "-vh");
 
+    private static final List<String> STOATFLOW_SERDE_SUFFIXES = List.of("-repartition", "-changelog", "-changelog-right",
+            "-changelog-group", "-timer", "-subscription-registration-topic-pk", "-subscription-registration-topic-fk", "-subscription-response-topic");
+
     private InternalTopics() {
     }
 
@@ -83,9 +86,13 @@ public final class InternalTopics {
      * The topic names that Kafka Streams passes to the serdes of internal topics and state stores: the names of
      * {@link #namesOf}, plus the {@code -pk}, {@code -fk} and {@code -vh} names that a foreign key join uses to
      * serialize parts of its records. These three topics never exist.
+     * <p>
+     * StoatFlow has no repartition topics, but serializes keys with their names, and with other names after a store or
+     * a step. The topology does not show them, so the result has a pattern with a {@code *} for each kind.
      */
     public static Set<String> serdeNamesOf(TopologyDescription description, String applicationId) {
         final var result = new TreeSet<String>();
+        STOATFLOW_SERDE_SUFFIXES.forEach(suffix -> result.add(applicationId + "-*" + suffix));
         for (final var name : namesOf(description, applicationId)) {
             result.add(name);
             if (name.endsWith(FK_REGISTRATION_SUFFIX)) {

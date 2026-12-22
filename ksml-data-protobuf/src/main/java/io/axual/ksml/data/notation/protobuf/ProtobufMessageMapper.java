@@ -25,7 +25,9 @@ import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Descriptors.EnumValueDescriptor;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.DynamicMessage;
+import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
+import com.google.protobuf.UnknownFieldSet;
 import io.axual.ksml.data.mapper.DataTypeDataSchemaMapper;
 import io.axual.ksml.data.object.DataBoolean;
 import io.axual.ksml.data.object.DataByte;
@@ -44,14 +46,20 @@ import io.axual.ksml.data.object.DataShort;
 import io.axual.ksml.data.object.DataString;
 import io.axual.ksml.data.object.DataStruct;
 import io.axual.ksml.data.object.DataTuple;
+import io.axual.ksml.data.object.DataUInt64;
 import io.axual.ksml.data.schema.DataSchema;
+import io.axual.ksml.data.schema.DataSchemaConstants;
 import io.axual.ksml.data.schema.EnumSchema;
 import io.axual.ksml.data.schema.ListSchema;
 import io.axual.ksml.data.schema.MapSchema;
+import io.axual.ksml.data.schema.StructSchema;
+import io.axual.ksml.data.schema.UnionSchema;
 import io.axual.ksml.data.type.DataType;
 import io.axual.ksml.data.type.EnumType;
+import io.axual.ksml.data.util.HiddenKeys;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -73,6 +81,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * </ul>
  */
 public final class ProtobufMessageMapper {
+    private static final String VALUE_KEY = "value";
     private static final DataTypeDataSchemaMapper TYPES = new DataTypeDataSchemaMapper();
     // JSON writes these values as text, so a double or float field takes them back
     private static final Map<String, Double> NUMBERS_AS_TEXT = Map.of(
@@ -80,6 +89,22 @@ public final class ProtobufMessageMapper {
     private final ProtobufDescriptorSchemaMapper schemaMapper = new ProtobufDescriptorSchemaMapper();
     // Full schemas for messages whose schema was cut at a recursion
     private final Map<Descriptor, ProtobufStructSchema> fullSchemas = new ConcurrentHashMap<>();
+    // Null means extraFields: fail
+    private final ProtobufDroppedExtraFields droppedFields;
+
+    /**
+     * A mapper that fails a value with fields that the message does not have ({@code extraFields: fail}).
+     */
+    public ProtobufMessageMapper() {
+        this(null);
+    }
+
+    /**
+     * @param droppedFields the log of dropped fields for {@code extraFields: drop}, or null for {@code extraFields: fail}
+     */
+    ProtobufMessageMapper(ProtobufDroppedExtraFields droppedFields) {
+        this.droppedFields = droppedFields;
+    }
 
     /**
      * Maps a message to a KSML struct.
@@ -91,18 +116,22 @@ public final class ProtobufMessageMapper {
     public DataStruct toDataObject(Message message, ProtobufStructSchema schema) {
         final var full = full(schema);
         final var result = new DataStruct(full);
+        final var unknown = UnknownFieldSet.newBuilder(message.getUnknownFields());
         for (final var field : message.getDescriptorForType().getFields()) {
             if (!field.isRepeated() && field.hasPresence() && !message.hasField(field)) continue;
             final var structField = full.field(field.getName());
             final var fieldSchema = structField != null ? structField.schema() : null;
             if (field.isMapField()) {
-                result.put(field.getName(), toMap(field, message, fieldSchema instanceof MapSchema ms ? ms.valueSchema() : null));
+                result.put(field.getName(), toMap(field, message, fieldSchema instanceof MapSchema ms ? ms.valueSchema() : null, unknown));
             } else if (field.isRepeated()) {
                 result.put(field.getName(), toList(field, message, fieldSchema instanceof ListSchema ls ? ls.valueSchema() : null));
             } else {
                 result.put(field.getName(), value(field, message.getField(field), fieldSchema));
             }
         }
+        result.put(HiddenKeys.DESCRIPTOR, new DataLong(ProtobufDescriptorIds.keep(message.getDescriptorForType())));
+        final var unknownFields = unknown.build();
+        if (!unknownFields.asMap().isEmpty()) result.put(HiddenKeys.UNKNOWN, new DataBytes(unknownFields.toByteArray()));
         return result;
     }
 
@@ -118,13 +147,18 @@ public final class ProtobufMessageMapper {
         return list;
     }
 
-    private DataMap toMap(FieldDescriptor field, Message message, DataSchema valueSchema) {
+    private DataMap toMap(FieldDescriptor field, Message message, DataSchema valueSchema, UnknownFieldSet.Builder unknown) {
         final var keyField = field.getMessageType().findFieldByName("key");
-        final var valueField = field.getMessageType().findFieldByName("value");
+        final var valueField = field.getMessageType().findFieldByName(VALUE_KEY);
         final var map = new DataMap(valueType(valueField, valueSchema));
         final var count = message.getRepeatedFieldCount(field);
         for (int i = 0; i < count; i++) {
             final var entry = (Message) message.getRepeatedField(field, i);
+            // A closed enum value that the descriptor does not list: the whole entry is an unknown field of the message
+            if (entry.getUnknownFields().hasField(valueField.getNumber())) {
+                unknown.mergeField(field.getNumber(), UnknownFieldSet.Field.newBuilder().addLengthDelimited(entry.toByteString()).build());
+                continue;
+            }
             final var key = entry.getField(keyField);
             final var keyString = switch (keyField.getType()) {
                 case UINT32, FIXED32 -> Integer.toUnsignedString((Integer) key);
@@ -147,7 +181,8 @@ public final class ProtobufMessageMapper {
         return switch (field.getType()) {
             case INT32, SINT32, SFIXED32 -> new DataInteger((Integer) value);
             case UINT32, FIXED32 -> new DataLong(Integer.toUnsignedLong((Integer) value));
-            case INT64, SINT64, SFIXED64, UINT64, FIXED64 -> new DataLong((Long) value);
+            case INT64, SINT64, SFIXED64 -> new DataLong((Long) value);
+            case UINT64, FIXED64 -> new DataUInt64((Long) value);
             case FLOAT -> new DataFloat((Float) value);
             case DOUBLE -> new DataDouble((Double) value);
             case BOOL -> new DataBoolean((Boolean) value);
@@ -163,6 +198,13 @@ public final class ProtobufMessageMapper {
             }
             case MESSAGE, GROUP -> {
                 final var message = (Message) value;
+                final var type = message.getDescriptorForType();
+                if (ProtobufWellKnownTypes.isWrapper(type)) {
+                    final var inner = type.findFieldByName(VALUE_KEY);
+                    yield value(inner, message.getField(inner), schema);
+                }
+                final var plain = ProtobufWellKnownTypes.read(message);
+                if (plain != null) yield plain;
                 final var struct = schema instanceof ProtobufStructSchema s ? s : schemaMapper.toDataSchema(message.getDescriptorForType());
                 yield toDataObject(message, struct);
             }
@@ -172,7 +214,8 @@ public final class ProtobufMessageMapper {
     /**
      * Maps KSML data to a message of the given descriptor. A field of the data matches a field of the message by its
      * name or by its JSON name. Every value must fit its field: the range of a number, at most one member of a
-     * {@code oneof}, and no field that the message does not have. Map entries are written sorted by key.
+     * {@code oneof}, and no field that the message does not have, unless the mapper drops such fields. Map entries
+     * are written sorted by key.
      *
      * @param value      the KSML struct
      * @param descriptor the descriptor of the message to write
@@ -181,8 +224,66 @@ public final class ProtobufMessageMapper {
      *                                path and the reason
      */
     public DynamicMessage toMessage(DataObject value, Descriptor descriptor) {
-        final var writer = new Writer(descriptor.getFullName());
-        final var builder = writer.message("", value, descriptor, 1);
+        final var dropped = droppedFields != null ? new ArrayList<String>() : null;
+        final var result = write(value, descriptor, dropped);
+        if (dropped != null && !dropped.isEmpty()) droppedFields.report(descriptor.getFullName(), dropped);
+        return result;
+    }
+
+    /**
+     * Checks that KSML data fits a message of the given descriptor, like {@link #toMessage(DataObject, Descriptor)},
+     * but does not log or count dropped fields.
+     *
+     * @param value      the KSML struct
+     * @param descriptor the descriptor of the message
+     * @throws ProtobufWriteException when the data does not fit the message
+     */
+    public void check(DataObject value, Descriptor descriptor) {
+        write(value, descriptor, droppedFields != null ? new ArrayList<>() : null);
+    }
+
+    /**
+     * Lists the fields of a schema that a message does not have, for the check at startup. Nested structs are
+     * compared with the message type of their field. A Protobuf schema is not compared: its fields are the fields of
+     * its message.
+     *
+     * @param source     the schema of the data, for example an Avro schema
+     * @param descriptor the descriptor of the target message
+     * @return the paths of the fields that the message does not have, empty when there are none
+     */
+    static List<String> extraFields(DataSchema source, Descriptor descriptor) {
+        final var result = new ArrayList<String>();
+        extraFields("", source, descriptor, result, 1);
+        return result;
+    }
+
+    private static void extraFields(String path, DataSchema source, Descriptor descriptor, List<String> result, int depth) {
+        if (depth > Writer.MAX_DEPTH || !(source instanceof StructSchema struct) || struct instanceof ProtobufStructSchema) return;
+        for (final var field : struct.fields()) {
+            if (field.name() == null || field.name().startsWith("@")) continue;
+            final var fieldPath = Writer.path(path, field.name());
+            final var target = Writer.field(descriptor, field.name());
+            if (target == null) {
+                result.add(fieldPath);
+            } else if (target.getJavaType() == FieldDescriptor.JavaType.MESSAGE && !target.isMapField() && !ProtobufWellKnownTypes.isPlain(target.getMessageType())) {
+                var schema = withoutNull(field.schema());
+                if (target.isRepeated()) schema = schema instanceof ListSchema list ? withoutNull(list.valueSchema()) : null;
+                extraFields(target.isRepeated() ? fieldPath + "[]" : fieldPath, schema, target.getMessageType(), result, depth + 1);
+            }
+        }
+    }
+
+    // An optional Avro field is a union of null and one other type
+    private static DataSchema withoutNull(DataSchema schema) {
+        if (!(schema instanceof UnionSchema union)) return schema;
+        final var members = Arrays.stream(union.members()).map(UnionSchema.Member::schema)
+                .filter(member -> !DataSchemaConstants.NULL_TYPE.equals(member.type())).toList();
+        return members.size() == 1 ? members.getFirst() : null;
+    }
+
+    private DynamicMessage write(DataObject value, Descriptor descriptor, List<String> dropped) {
+        final var writer = new Writer(descriptor.getFullName(), dropped);
+        final var builder = writer.message("", dropped != null ? "" : null, value, descriptor, 1);
         if (!builder.isInitialized()) {
             throw writer.fail("", "missing required fields " + builder.findInitializationErrors(), ProtobufWriteException.REASON_VALUE);
         }
@@ -193,13 +294,17 @@ public final class ProtobufMessageMapper {
     }
 
     /**
-     * Writes one message. It knows the name of the outer message, which every error names.
+     * Writes one message. It knows the name of the outer message, which every error names, and collects the paths of
+     * dropped fields in {@code dropped}, which is null when such fields fail. Next to the path of each value it passes
+     * a pattern, the path without list indexes and map keys, which names a dropped field in the log. The pattern is
+     * null when nothing is dropped.
      */
-    private record Writer(String messageName) {
+    private record Writer(String messageName, List<String> dropped) {
         private static final int MAX_DEPTH = 100;
         private static final String VALUE = ProtobufWriteException.REASON_VALUE;
+        private static final String VALUE_PREFIX = "value ";
 
-        private DynamicMessage.Builder message(String path, DataObject value, Descriptor descriptor, int depth) {
+        private DynamicMessage.Builder message(String path, String pattern, DataObject value, Descriptor descriptor, int depth) {
             if (depth > MAX_DEPTH) throw fail(path, "the message is nested deeper than " + MAX_DEPTH + " levels", VALUE);
             final Set<Map.Entry<String, DataObject>> entries = switch (value) {
                 case DataStruct struct -> struct.entrySet();
@@ -207,26 +312,59 @@ public final class ProtobufMessageMapper {
                 case null, default -> throw fail(path, "can not write " + typeName(value) + " as message " + descriptor.getFullName(), VALUE);
             };
 
-            final var values = fieldValues(path, entries, descriptor);
+            final var values = fieldValues(path, pattern, entries, descriptor);
             checkOneofs(path, values, descriptor);
 
             final var builder = DynamicMessage.newBuilder(descriptor);
             for (final var field : descriptor.getFields()) {
                 final var fieldValue = values.get(field);
-                if (!isSet(fieldValue)) continue;
+                if (!isSet(fieldValue) && !writesNull(field, fieldValue, values) || isUnsetWrapper(field, fieldValue)) continue;
                 final var fieldPath = path(path, field.getName());
+                final var fieldPattern = pattern != null ? path(pattern, field.getName()) : null;
                 if (field.isMapField()) {
-                    writeMap(builder, field, fieldPath, fieldValue, depth);
+                    writeMap(builder, field, fieldPath, fieldPattern, fieldValue, depth);
                 } else if (field.isRepeated()) {
-                    writeList(builder, field, fieldPath, fieldValue, depth);
+                    writeList(builder, field, fieldPath, fieldPattern, fieldValue, depth);
                 } else {
-                    builder.setField(field, single(fieldPath, field, fieldValue, depth));
+                    builder.setField(field, single(fieldPath, fieldPattern, field, fieldValue, depth));
                 }
+            }
+            if (value instanceof DataStruct struct && descriptor.getFullName().equals(HiddenKeys.messageName(struct))) {
+                writeUnknown(path, struct.get(HiddenKeys.UNKNOWN), values, builder);
             }
             return builder;
         }
 
-        private Map<FieldDescriptor, DataObject> fieldValues(String path, Set<Map.Entry<String, DataObject>> entries, Descriptor descriptor) {
+        // Writes back the unknown fields that KSML read. A number that the message knows is parsed as that field,
+        // unless the data sets a single field with this number by name
+        private void writeUnknown(String path, DataObject unknown, Map<FieldDescriptor, DataObject> values, DynamicMessage.Builder builder) {
+            if (unknown == null) return;
+            if (!(unknown instanceof DataBytes bytes) || bytes.value() == null) {
+                throw fail(path, HiddenKeys.UNKNOWN + " must hold bytes, but holds " + typeName(unknown), VALUE);
+            }
+            final UnknownFieldSet fields;
+            try {
+                fields = UnknownFieldSet.parseFrom(bytes.value());
+            } catch (InvalidProtocolBufferException _) {
+                throw fail(path, HiddenKeys.UNKNOWN + " does not hold valid Protobuf fields", VALUE);
+            }
+            final var rest = UnknownFieldSet.newBuilder();
+            for (final var entry : fields.asMap().entrySet()) {
+                final var field = builder.getDescriptorForType().findFieldByNumber(entry.getKey());
+                if (field == null) {
+                    rest.mergeField(entry.getKey(), entry.getValue());
+                } else if (field.isRepeated() || !isSet(values.get(field))) {
+                    try {
+                        builder.mergeFrom(entry.getValue().toByteString(entry.getKey()));
+                    } catch (InvalidProtocolBufferException _) {
+                        throw fail(path(path, field.getName()), "the unknown field " + entry.getKey() + " does not fit the field", VALUE);
+                    }
+                }
+            }
+            builder.setUnknownFields(rest.mergeFrom(builder.getUnknownFields()).build());
+        }
+
+        private Map<FieldDescriptor, DataObject> fieldValues(String path, String pattern, Set<Map.Entry<String, DataObject>> entries, Descriptor descriptor) {
             final var values = new HashMap<FieldDescriptor, DataObject>();
             final var keys = new HashMap<FieldDescriptor, String>();
             final var extraFields = new ArrayList<String>();
@@ -236,7 +374,8 @@ public final class ProtobufMessageMapper {
                 if (key.startsWith("@")) continue;
                 final var field = field(descriptor, key);
                 if (field == null) {
-                    extraFields.add(key);
+                    // A dropped None loses no data, so it is not reported
+                    if (dropped == null || isSet(entry.getValue())) extraFields.add(key);
                 } else {
                     final var otherKey = keys.putIfAbsent(field, key);
                     if (otherKey != null) {
@@ -245,7 +384,12 @@ public final class ProtobufMessageMapper {
                     values.put(field, entry.getValue());
                 }
             }
-            if (!extraFields.isEmpty()) {
+            if (!extraFields.isEmpty() && dropped != null) {
+                for (final var key : extraFields) {
+                    final var fieldPattern = path(pattern, key);
+                    if (!dropped.contains(fieldPattern)) dropped.add(fieldPattern);
+                }
+            } else if (!extraFields.isEmpty()) {
                 final var where = path.isEmpty() ? "" : ", field '" + path + "': message " + descriptor.getFullName();
                 throw new ProtobufWriteException("Protobuf message " + messageName + where + " has no fields " + extraFields + oneofHint(descriptor, extraFields), ProtobufWriteException.REASON_EXTRA_FIELD);
             }
@@ -266,21 +410,47 @@ public final class ProtobufMessageMapper {
 
         private void checkOneofs(String path, Map<FieldDescriptor, DataObject> values, Descriptor descriptor) {
             for (final var oneof : descriptor.getRealOneofs()) {
-                final var setMembers = oneof.getFields().stream().filter(f -> isSet(values.get(f))).map(FieldDescriptor::getName).toList();
+                final var setMembers = oneof.getFields().stream().filter(f -> isSet(values.get(f)) && !isUnsetWrapper(f, values.get(f)))
+                        .map(FieldDescriptor::getName).toList();
                 if (setMembers.size() > 1) {
                     throw fail(path(path, oneof.getName()), "more than one member of the oneof is set: " + setMembers, VALUE);
                 }
             }
         }
 
-        private void writeList(DynamicMessage.Builder builder, FieldDescriptor field, String path, DataObject value, int depth) {
+        private void writeList(DynamicMessage.Builder builder, FieldDescriptor field, String path, String pattern, DataObject value, int depth) {
             if (!(value instanceof DataList list)) throw wrongType(path, field, value);
+            final var itemPattern = pattern != null ? pattern + "[]" : null;
             for (int i = 0; i < list.size(); i++) {
                 final var itemPath = path + "[" + i + "]";
                 final var item = list.get(i);
-                if (!isSet(item)) throw fail(itemPath, "a list can not hold None", VALUE);
-                builder.addRepeatedField(field, single(itemPath, field, item, depth));
+                if (!isSet(item) && !holdsNull(field) || isUnsetWrapper(field, item)) throw fail(itemPath, "a list can not hold None", VALUE);
+                builder.addRepeatedField(field, single(itemPath, itemPattern, field, item, depth));
             }
+        }
+
+        // None for a Value field is its null value, but not when another member of its oneof is set
+        private static boolean writesNull(FieldDescriptor field, DataObject value, Map<FieldDescriptor, DataObject> values) {
+            if (value == null || !holdsNull(field)) return false;
+            final var oneof = field.getRealContainingOneof();
+            return oneof == null || oneof.getFields().stream().noneMatch(member -> isSet(values.get(member)));
+        }
+
+        // The old form {'value': None} or {} of a wrapper means not set, like None
+        private static boolean isUnsetWrapper(FieldDescriptor field, DataObject value) {
+            if (value == null || field.getJavaType() != FieldDescriptor.JavaType.MESSAGE) return false;
+            if (!ProtobufWellKnownTypes.isWrapper(field.getMessageType()) || !isWrapperStruct(value)) return false;
+            final DataObject inner = switch (value) {
+                case DataStruct struct -> struct.get(VALUE_KEY);
+                case DataMap map -> map.get(VALUE_KEY);
+                default -> null;
+            };
+            return !isSet(inner);
+        }
+
+        // A google.protobuf.Value holds None as its null value
+        private static boolean holdsNull(FieldDescriptor field) {
+            return field.getJavaType() == FieldDescriptor.JavaType.MESSAGE && ProtobufWellKnownTypes.VALUE.equals(field.getMessageType().getFullName());
         }
 
         private static boolean isSet(DataObject value) {
@@ -312,7 +482,7 @@ public final class ProtobufMessageMapper {
             return null;
         }
 
-        private void writeMap(DynamicMessage.Builder builder, FieldDescriptor field, String path, DataObject value, int depth) {
+        private void writeMap(DynamicMessage.Builder builder, FieldDescriptor field, String path, String pattern, DataObject value, int depth) {
             final Set<Map.Entry<String, DataObject>> entries = switch (value) {
                 case DataMap map -> map.entrySet();
                 case DataStruct struct -> struct.entrySet();
@@ -320,18 +490,21 @@ public final class ProtobufMessageMapper {
             };
             final var entryType = field.getMessageType();
             final var keyField = entryType.findFieldByName("key");
-            final var valueField = entryType.findFieldByName("value");
+            final var valueField = entryType.findFieldByName(VALUE_KEY);
+            final var entryPattern = pattern != null ? pattern + "[]" : null;
             final var sorted = new ArrayList<MapEntry>(entries.size());
             for (final var entry : entries) {
                 final var entryPath = path + "[" + entry.getKey() + "]";
-                if (!isSet(entry.getValue())) throw fail(entryPath, "a map can not hold None as a value", VALUE);
+                if (!isSet(entry.getValue()) && !holdsNull(valueField) || isUnsetWrapper(valueField, entry.getValue())) {
+                    throw fail(entryPath, "a map can not hold None as a value", VALUE);
+                }
                 sorted.add(new MapEntry(mapKey(entryPath, keyField, entry.getKey()), entryPath, entry.getValue()));
             }
             sorted.sort((a, b) -> compareKeys(keyField, a.key(), b.key()));
             for (final var entry : sorted) {
                 builder.addRepeatedField(field, DynamicMessage.newBuilder(entryType)
                         .setField(keyField, entry.key())
-                        .setField(valueField, single(entry.path(), valueField, entry.value(), depth))
+                        .setField(valueField, single(entry.path(), entryPattern, valueField, entry.value(), depth))
                         .build());
             }
         }
@@ -366,17 +539,17 @@ public final class ProtobufMessageMapper {
             };
         }
 
-        private Object single(String path, FieldDescriptor field, DataObject value, int depth) {
+        private Object single(String path, String pattern, FieldDescriptor field, DataObject value, int depth) {
             return switch (field.getType()) {
                 case INT32, SINT32, SFIXED32 -> (int) integral(path, field, value, Integer.MIN_VALUE, Integer.MAX_VALUE);
                 case UINT32, FIXED32 -> (int) integral(path, field, value, 0, 0xFFFFFFFFL);
                 case INT64, SINT64, SFIXED64 -> integral(path, field, value, Long.MIN_VALUE, Long.MAX_VALUE);
-                // Written as signed bits, the way they are read
-                case UINT64, FIXED64 -> integral(path, field, value, Long.MIN_VALUE, Long.MAX_VALUE);
+                case UINT64, FIXED64 -> unsigned64(path, field, value);
                 case FLOAT -> floatValue(path, field, value);
                 case DOUBLE -> switch (value) {
                     case DataDouble d -> d.value();
                     case DataFloat f -> (double) f.value();
+                    case DataUInt64 u -> u.doubleValue();
                     case DataString t when NUMBERS_AS_TEXT.containsKey(t.value()) -> NUMBERS_AS_TEXT.get(t.value());
                     default -> (double) integral(path, field, value, Long.MIN_VALUE, Long.MAX_VALUE);
                 };
@@ -390,16 +563,42 @@ public final class ProtobufMessageMapper {
                 }
                 case BYTES -> bytes(path, field, value);
                 case ENUM -> enumValue(path, field, value);
-                case MESSAGE, GROUP -> message(path, value, field.getMessageType(), depth + 1).buildPartial();
+                case MESSAGE, GROUP -> messageValue(path, pattern, field.getMessageType(), value, depth);
             };
+        }
+
+        private Message messageValue(String path, String pattern, Descriptor type, DataObject value, int depth) {
+            if (ProtobufWellKnownTypes.isWrapper(type) && !isWrapperStruct(value)) {
+                final var inner = type.findFieldByName(VALUE_KEY);
+                return DynamicMessage.newBuilder(type).setField(inner, single(path, pattern, inner, value, depth)).build();
+            }
+            final ProtobufWellKnownTypes.Failure failure = (p, reason) -> fail(p, reason, VALUE);
+            final var plain = ProtobufWellKnownTypes.write(path, value, type, failure);
+            if (plain != null) return plain;
+            if (value instanceof DataString text) {
+                final var message = ProtobufWellKnownTypes.writeText(path, text.value(), type, failure);
+                if (message != null) return message;
+            }
+            return message(path, pattern, value, type, depth + 1).buildPartial();
+        }
+
+        // KSML 1.x showed a wrapper as a dict with the key 'value'
+        private static boolean isWrapperStruct(DataObject value) {
+            final Set<Map.Entry<String, DataObject>> entries = switch (value) {
+                case DataStruct struct -> struct.entrySet();
+                case DataMap map -> map.entrySet();
+                default -> null;
+            };
+            return entries != null && entries.stream().allMatch(entry -> entry.getKey().equals(VALUE_KEY) || entry.getKey().startsWith("@"));
         }
 
         private float floatValue(String path, FieldDescriptor field, DataObject value) {
             if (value instanceof DataFloat f) return f.value();
+            if (value instanceof DataUInt64 u) return (float) u.doubleValue();
             if (value instanceof DataString t && NUMBERS_AS_TEXT.containsKey(t.value())) return NUMBERS_AS_TEXT.get(t.value()).floatValue();
             if (value instanceof DataDouble d) {
                 if (Double.isFinite(d.value()) && Math.abs(d.value()) > Float.MAX_VALUE) {
-                    throw fail(path, "value " + d.value() + " out of range of a float", VALUE);
+                    throw fail(path, VALUE_PREFIX + d.value() + " out of range of a float", VALUE);
                 }
                 return (float) (double) d.value();
             }
@@ -438,7 +637,18 @@ public final class ProtobufMessageMapper {
             return enumType.findValueByNumberCreatingIfUnknown(number);
         }
 
+        // The bits of a value from 0 to 2^64 - 1. A DataUInt64 already holds them; any other number must be 0 or more
+        private long unsigned64(String path, FieldDescriptor field, DataObject value) {
+            if (value instanceof DataUInt64 u) return u.value();
+            final var result = integral(path, field, value, Long.MIN_VALUE, Long.MAX_VALUE);
+            if (result < 0) throw fail(path, VALUE_PREFIX + result + " out of range [0, " + DataUInt64.MAX_VALUE + "]", VALUE);
+            return result;
+        }
+
         private long integral(String path, FieldDescriptor field, DataObject value, long min, long max) {
+            if (value instanceof DataUInt64 u && u.value() < 0) {
+                throw fail(path, VALUE_PREFIX + u + " out of range [" + min + ", " + max + "]", VALUE);
+            }
             final long result = switch (value) {
                 case DataLong l -> l.value();
                 case DataInteger i -> i.value();
@@ -447,7 +657,7 @@ public final class ProtobufMessageMapper {
                 case null, default -> throw wrongType(path, field, value);
             };
             if (result < min || result > max) {
-                throw fail(path, "value " + result + " out of range [" + min + ", " + max + "]", VALUE);
+                throw fail(path, VALUE_PREFIX + result + " out of range [" + min + ", " + max + "]", VALUE);
             }
             return result;
         }

@@ -592,7 +592,7 @@ namely when you say `keyType: xml` you refer to a schemaless XML type. See the t
 | csv        | No         | Always      | n/a                                  | Loads Schema.csv from disk   |
 | json       | No         | Never       | Schemaless JSON                      | n/a                          |
 | jsonschema | No         | Always      | Loads latest JSON Schema from SR     | Loads Schema.json from disk  |
-| protobuf   | No         | Always      | n/a (stops at startup)               | Loads Schema.proto from disk |
+| protobuf   | No         | Always      | n/a (stops at startup)               | Loads message Schema from disk |
 | xml        | No         | Optional    | Schemaless XML                       | Loads Schema.xsd from disk   |
 
 ### Format Selection Guide
@@ -887,18 +887,55 @@ mapped to logical types yet.
 ### Protobuf
 
 Protobuf is a popular encoding format developed by Google. KSML reads and writes Protobuf records itself, with a
-message from a `.proto` file in the schema directory. In `ksml-runner.yaml`, use a notation entry of type
+message from the `.proto` files in the schema directory. In `ksml-runner.yaml`, use a notation entry of type
 `apicurio_protobuf`, see [Notation Configuration](configuration-reference.md#notation-configuration).
 
 **Syntax:**
 
 ```yaml
-# Loads <name>.proto from the schema directory, with the top-level message of the same name
-valueType: protobuf:<name>
+# The name of a message, best its full name with a leading dot, such as .shop.Order
+valueType: protobuf:<message name>
 ```
 
-The file and the message must have the same name: `protobuf:UserProfile` reads the message `UserProfile` from
-`UserProfile.proto`. A Protobuf type without a message name, such as `valueType: protobuf`, stops KSML at startup.
+The name after `protobuf:` is the name of a message, not the name of a file. At startup KSML reads all `.proto` files
+of the schema directory and its sub-folders, once. An `import` path starts at the schema directory. KSML finds the
+message in two steps:
+
+1. The name is the full name of a message, for example `shop.Order` for the message `Order` in `package shop;`, and
+   not also the end of another full name. A name that starts with a dot, such as `.shop.Order`, is only looked up as
+   a full name.
+2. Otherwise the name is the end of exactly one full name, cut at a dot. `Order`, `v2.Order` and `Order.Item` (a
+   nested message) are such ends. `der` never matches `Order`.
+
+For example, with `anything.proto` that declares `shop.Order` and `order_v2.proto` that declares `shop.v2.Order`,
+`protobuf:shop.Order` and `protobuf:v2.Order` each find one message. `protobuf:Order` stops KSML, because it fits both:
+
+```text
+Protobuf schema 'Order' is ambiguous: shop.Order (anything.proto), shop.v2.Order (order_v2.proto).
+Use a longer name, for example 'shop.Order' or 'v2.Order'.
+```
+
+A name can become ambiguous when someone adds a file to the schema directory later. This is also true for a full
+name: `protobuf:shop.Order` stops KSML when a file with `com.shop.Order` is added. Only a name with a leading dot, such
+as `protobuf:.shop.Order`, can never become ambiguous, so use that form. `protobuf:order_v2` (a file name) stops KSML
+too. Some more rules:
+
+- Two files that declare the same full name stop KSML, also when no stream uses the name.
+- A `.proto` file that does not parse is left out with a warning. A short name then stops KSML, because KSML can not know
+  whether the left-out file has a message with that name. Full names keep working. A `.desc` file that is not a
+  descriptor set stops KSML, and so does a sub-folder that KSML can not read.
+- The Google well-known types, such as `google.protobuf.Timestamp`, can be imported, but are never found by a name
+  after `protobuf:`.
+- KSML follows symbolic links, such as the links of a Kubernetes ConfigMap, and skips files and folders whose name
+  starts with a dot.
+- A proto2 group or an `edition` line in a `.proto` file stops KSML, also when no stream uses the file. Put a descriptor set in the schema directory
+  instead: a `.desc` file made with `protoc --include_imports --descriptor_set_out=Name.desc`. When a `.proto` file
+  has the same path as a file in a descriptor set, KSML uses the descriptor set. A descriptor set with an Edition
+  stops KSML.
+- With the Apicurio wire format, KSML can not write a nested message to a topic. Set `wireFormat: confluent` on the notation to write one. When a stream writes a message that
+  an imported file declares, the subject in the registry must hold that imported file.
+
+A Protobuf type without a message name, such as `valueType: protobuf`, stops KSML at startup.
 
 **Example:**
 
@@ -907,22 +944,217 @@ streams:
   user_profiles:
     topic: user-profiles
     keyType: string
-    valueType: protobuf:UserProfile
+    valueType: protobuf:shop.UserProfile
   orders:
     topic: orders
     keyType: string
-    valueType: protobuf:Order
+    valueType: protobuf:shop.Order
 ```
 
-A `bytes` field takes Python `bytes`, or a text with base64. KSML reads every text for a `bytes` field as base64, so a
+A `bytes` field reaches Python as `bytes`. It takes Python `bytes`, a `bytearray`, a list of numbers from 0 to 255, or a text with base64. KSML reads every text for a `bytes` field as base64, so a
 Python function that wants to write raw bytes must return `bytes`, not a string. For example, the text `"test"` is
 valid base64, so KSML writes it as 3 other bytes, without an error. Return `b"test"` to write the 4 bytes of `test`.
+
+A proto2 field with a custom default, such as `optional int32 x = 1 [default = 5]`, is not in the dict when it is not
+set. Use `value.get("x", 5)` to read it with its default. A `float` field reaches Python with its exact value, so
+`0.1` shows as `0.10000000149011612`. Use `round()` when you compare or show it.
 
 A `oneof` shows in Python as one field for each of its members, under the name of the member. A member that is not
 set is not in the record, so read a member with `value.get("text")`, which gives `None` then. To write a `oneof`, set one of its members. The name of the `oneof` itself is not a field.
 
 A whole number written to a `float` or `double` field is rounded when the field can not hold it exactly. For example,
 `9007199254740993` becomes `9007199254740992` in a `double` field.
+
+A `uint64` or `fixed64` field reaches Python as a positive `int` from 0 to `18446744073709551615` (2^64 - 1), also in a
+list, a `oneof`, a map value and a `UInt64Value`. A map key of such a type stays a positive text. Python may write an
+`int` in the same range; a negative number fails the record with the name of the field. When such a value goes to
+another format, JSON gets the same number, a `double` gets it rounded, and an Avro `long` fails for a value above
+`9223372036854775807`.
+
+The Google well-known types show in Python as plain values, like in the JSON form of Protobuf. Python can write them
+in the same form:
+
+| Type | Python reads | Python may write |
+|---|---|---|
+| `Int32Value`, `Int64Value`, `UInt32Value`, `UInt64Value`, `DoubleValue`, `FloatValue`, `BoolValue`, `StringValue`, `BytesValue` | The value, such as `5` or `"hi"`. A field that is not set is not in the dict | The value, `None` for not set, or `{"value": 5}`. `0` is written as a set field |
+| `Struct` | A dict, such as `{"a": 1.0, "b": [True, None]}` | A dict |
+| `Value` | One value: `None`, a `bool`, a `float`, a `str`, a dict or a list | The same. `None` is written as `null_value` |
+| `ListValue` | A list, such as `[1.0, "a"]` | A list |
+| `Timestamp` | A dict, such as `{"seconds": 1767225600, "nanos": 0}` | The dict, or a text such as `"2026-01-01T00:00:00Z"` |
+| `Duration` | A dict, such as `{"seconds": 1, "nanos": 500000000}` | The dict, or a text such as `"1.5s"` |
+| `Any`, `FieldMask`, `Empty` | A dict with the fields of the message, such as `{"paths": ["a.b"]}` for a `FieldMask` | The same |
+
+A `Struct`, `Value` or `ListValue` holds every number as a `float`, so `1` reads back as `1.0`. An `int` that a
+`float` can not hold exactly, such as `2**53 + 1`, fails the record. A dict with the key `fields` is written as a
+`Struct` with the key `fields`, not as the inner form of a `Struct`. A `Timestamp` and a `Duration` stay a dict, because
+a Python `datetime` holds only microseconds and would lose the nanoseconds.
+
+#### Fields that the .proto does not have
+
+A producer can write a record with a newer schema that has more fields than the `.proto` of the stream. KSML keeps
+these fields as they are, as unknown fields, and writes them back when the record goes to a topic with the same
+message. A Python dict of a Protobuf message has two keys for this:
+
+- `@descriptor` is a number that tells KSML which message the dict came from. Every dict of a Protobuf message has it.
+- `@unknown` holds the unknown fields as `bytes`. It is only there when the record has unknown fields.
+
+These keys show in `value.keys()`, `len(value)`, `str(value)`, `json.dumps(value)` and in log lines, and a compare
+with a plain dict, such as `value == {"id": "o1"}`, is `False`. Python code must not change them. Code that loops over
+all keys, or compares whole dicts, should skip the keys that start with `@`:
+
+```python
+fields = {k: v for k, v in value.items() if not k.startswith("@")}
+```
+
+KSML removes both keys when the dict goes to another message or another format, such as JSON. To keep the unknown
+fields, change the dict that the function got, or copy it with `{**value}`. A new dict, such as
+`{"id": value["id"]}`, does not have them. When a function returns a dict of the same message without the unknown
+fields of its input, KSML logs a warning once, then at most once a minute with a count, and counts the record in
+`ksml_protobuf_dropped_fields_total`:
+
+```text
+Python function enrich_order returned shop.Order without the unknown fields [3, 7] of its input; they are not written. Change the dict that the function got to keep them
+```
+
+KSML compares the field numbers, not the values. A reducer that returns one of its two values gives no warning when
+both values have the same unknown field numbers. A join that returns `{**left, **right}` keeps the unknown fields of
+the right side only, and gives this warning when the left side has a number that the right side does not have.
+
+Keys are the exception. Kafka Streams compares keys by their bytes, so KSML drops the unknown fields when it reads a
+Protobuf key, and a Protobuf key has no `@unknown`. Two keys with the same fields and other unknown fields are then
+one key in a group, a join, a table or a store, and the output topic gets the key without them. A key that a function
+makes from a value loses its unknown fields when KSML writes it to a state store or an internal topic.
+
+#### The writer schema check
+
+When a record has a schema id, KSML gets the producer's schema of that id from the registry once, before it reads the
+first record with that id. It compares the message of that schema with the message of the stream. A new field, a
+removed or renamed field and a new enum value are fine. A type that KSML can not read exactly, such as an `int64` read
+as an `int32`, a field name with another number, or another message name, is a difference.
+
+With `writerSchemaCheck: fail` (the default), KSML logs one error line for a schema id with a difference, and its
+records fail and follow the error handler, which logs each record without a stack trace. With `warn`, KSML logs the difference once and reads the records with the `.proto` of the stream. A schema id
+with new fields is logged once at INFO level and counted in `ksml_protobuf_newer_schemas_total`: restart KSML with the
+new `.proto` to read the new fields.
+
+The check does not run for the internal topics of KSML. A schema id that the registry does not know fails its records,
+and KSML asks again after 5 minutes. When the registry can not be reached, KSML stops with `fail`, and reads on without
+the check with `warn`, and tries again after 5 minutes. Records with a Confluent schema GUID instead of a schema id are
+read without the check. A producer's schema that KSML can not parse is logged once with a warning, and its records are
+read with the `.proto` of the stream.
+
+#### A changed .proto of stored data
+
+KSML keeps Protobuf data in its state stores, in the buffers of `suppress` and in its internal topics (changelog
+and repartition topics). When you change
+the `.proto` of such data, KSML reads the old data with the new `.proto`. So KSML keeps each key and value message that
+it used for a store or internal topic in the compacted topic `<application.id>-ksml-descriptors`, and at startup,
+before Kafka Streams starts, it compares the local messages with the kept ones. It uses the rules of
+[the writer schema check](#the-writer-schema-check):
+
+- A new field, a removed field, a new enum value and a type that KSML reads exactly, such as an `int32` field that
+  becomes `int64`, are fine.
+- A field with a new name and the same number is fine. KSML logs it at INFO level at the first start with the new
+  name. The old name stays in use as long as the store holds data written with it: a new field with the old name and
+  another number stops KSML until a reset.
+- Any other change stops KSML, for example `int32` to `sint32`, `int64` to `int32`, a field name with another
+  number, an enum value with another number, or another message name. The error names the store or topic, the message
+  and the field, and the two ways out:
+
+```text
+KSML can not start. State store 'agg-store' holds values of s.Agg written with another .proto (descriptor
+1ef0b4ab99bcca55), and the local .proto reads them differently: [message s.Agg, field 'total': ...]. Deploy a .proto
+that reads this data, such as the last .proto that ran, or reset the application (the Kafka Streams application reset
+tool, and delete the local state) to start with empty state.
+```
+
+KSML keeps a message from the first start with it, because it can not know when the first record is written with it.
+So a rollback after a safe change is also stopped when the rollback reads the data differently: from `int64` back to
+`int32`, for example, after the `int64` version ran once. Deploy the newer `.proto` again, or reset the application.
+
+KSML creates the topic with one partition, `cleanup.policy=compact`, and the `replication.factor` and `topic.*`
+settings of the Kafka Streams configuration. Its name starts with the application id, like the other internal topics,
+so the rights for those also cover it. If topics are created by hand in your cluster, create it before the first
+start, with one partition and `cleanup.policy=compact`. Without compaction the kept messages expire and the check
+stops working, so KSML logs a warning when the topic has another `cleanup.policy`. KSML skips this warning when it can
+not read the topic settings, for example with Axual topic name resolving. When KSML can not create, read or write the
+topic, it stops.
+
+After a reset with the Kafka Streams reset tool, the changelog and repartition topics are empty or gone and the local
+state is deleted, so KSML finds the stores and topics empty. It then removes the kept messages of that store or topic
+and starts. A store with `logging: false` has no changelog topic, so KSML checks it only on an instance that has its
+local files. An instance without them starts, and logs a warning when the change would stop an instance that has
+them. Another instance can still have the data, so KSML never removes the kept messages of such a store. For a
+reset of an application with such a store, also delete the topic `<application.id>-ksml-descriptors`: the reset tool
+keeps it, and KSML creates it again at the next start.
+
+The check does not cover:
+
+- A field number that is used again for another field of the same type. By its bytes it is a renamed field, so KSML
+  reads the old data as the new field.
+- A table whose store uses its own topic as changelog, and a global table: they keep the bytes of the producer, and
+  the writer schema check covers them.
+- The stores and topics of a foreign key join, when the key of the left table is Protobuf.
+- A rolling deploy: while instances with the old and the new `.proto` run at the same time, both write to the same
+  stores.
+
+#### Fields that the message does not have
+
+When KSML writes a Protobuf record, the data can have fields that the message does not have, for example a Python
+dict with a key too many, or an Avro or JSON record with more fields. The setting `extraFields` of the notation says
+what KSML does with them:
+
+- `fail` (the default): the record fails and follows the error handler, and is counted in
+  `ksml_protobuf_errors_total` with the reason `extra-field`. The error lists all such fields in one line:
+  `Protobuf message shop.Order has no fields [cnt]`.
+- `drop`: KSML writes the record without these fields. It logs the fields once, then at most one line a minute with
+  the number of records, and counts the records in `ksml_protobuf_dropped_fields_total` with the reason
+  `extra-field`. The log names a field in a list or a map without its index or key, for example `items[].note`, so
+  records with longer lists or other map keys give no new log line, and map keys stay out of the log.
+
+The keys `@descriptor` and `@unknown`, and `@type` and `@schema` that 1.x code may still set, are never such fields.
+
+When the fields of the data are known at startup, for example a stream with an Avro `.avsc` schema that goes to a
+Protobuf `to`, KSML checks them at startup. With `fail` KSML then stops with the same error, and with `drop` it logs
+the fields that it will drop.
+
+To choose per stream, define two notations of the same type in `ksml-runner.yaml`, and pick one in the `valueType`:
+
+```yaml
+ksml:
+  notations:
+    protobuf:
+      type: apicurio_protobuf
+      schemaRegistry: apicurio
+    protobuf_lenient:
+      type: apicurio_protobuf
+      schemaRegistry: apicurio
+      extraFields: drop
+```
+
+```yaml
+streams:
+  orders:
+    topic: orders
+    valueType: protobuf:shop.Order           # fails a record with extra fields
+  order_summaries:
+    topic: order-summaries
+    valueType: protobuf_lenient:shop.Summary # drops the extra fields
+```
+
+On Axual Cloud only the defaults are set (`extraFields: fail`). To drop fields there, add a `mapValues` step before
+the `to` that keeps only the fields of the target message:
+
+```yaml
+- type: mapValues
+  mapper:
+    expression: '{k: v for k, v in value.items() if k in ("id", "total")}'
+    resultType: protobuf:shop.Summary
+```
+
+A field that a newer producer adds is not an extra field. KSML reads it as an unknown field (see
+[Fields that the .proto does not have](#fields-that-the-proto-does-not-have)), so `extraFields` does not
+apply to it.
 
 ### XML
 

@@ -263,10 +263,12 @@ as an empty key. A function that returns it, like a `groupBy` mapper, gives a `n
 
 | Function              | Operation                                               | What happens with a tombstone                                                                                                    |
 |-----------------------|---------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------|
-| `reducer`             | `reduce` after `groupBy` or `groupByKey`                | The record is skipped                                                                                                            |
-| `aggregator`          | `aggregate` after `groupBy` or `groupByKey`             | The record is skipped                                                                                                            |
+| `reducer`             | `reduce` after `groupBy` on a stream or `groupByKey`    | The record is skipped                                                                                                            |
+| `aggregator`          | `aggregate` after `groupBy` on a stream or `groupByKey` | The record is skipped                                                                                                            |
 | `valueJoiner`         | a join of a stream with a stream, table or global table | The stream record is skipped                                                                                                     |
 | `valueJoiner`         | `join` of two tables                                    | The joined row is deleted. For `leftJoin` and `outerJoin`, see [Tombstones in joins](operation-reference.md#tombstones-in-joins) |
+
+After `groupBy` on a table, a tombstone calls the `subtractor` of `aggregate` or `reduce` with the old value.
 
 `count` also skips tombstones. On a table, `filter` and `filterNot` do not call the `predicate` for a tombstone: the
 delete is passed on. A `foreignKeyExtractor` is called for a tombstone on the input table, but with the old value of
@@ -1056,7 +1058,7 @@ Determines which partition a record should be sent to when writing to a Kafka to
 | topic         | String  | The name of the topic the record is being sent to                     |
 | key           | Any     | The key of the record being partitioned. Can be `None` as `otherPartitioner` of a foreign-key `leftJoin` |
 | value         | Any     | The value of the record being partitioned. `None` in a foreign-key join |
-| headers       | List    | The record headers, as a list of `{"key": ..., "value": ...}` like in `metadataTransformer` |
+| headers       | List    | The record headers, as a list of `{"key": ..., "value": ...}` like in `metadataTransformer`. In a `to`, `toTopicNameExtractor` or `repartition` step, without the [schema id headers of the input](../migration-to-2.0.0.md#schema-id-headers-of-the-input-are-not-written) |
 | numPartitions | Integer | The total number of partitions available in the target topic          |
 
 #### Return Value
@@ -1216,7 +1218,7 @@ The function has access to record context for advanced routing decisions.
 |---------------|--------|-----------------------------------------|
 | key           | Any    | The key of the record being processed   |
 | value         | Any    | The value of the record being processed |
-| recordContext | Object | Record metadata and processing context  |
+| recordContext | Object | Record metadata and processing context. The headers do not have the [schema id headers of the input](../migration-to-2.0.0.md#schema-id-headers-of-the-input-are-not-written) |
 
 #### Return Value
 

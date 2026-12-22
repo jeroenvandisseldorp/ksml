@@ -23,6 +23,10 @@ package io.axual.ksml.execution;
 import io.stoatflow.core.exception.ProductionFailedComponent;
 import io.stoatflow.core.processor.Record;
 import io.stoatflow.core.exception.DeserializationContext;
+import com.microsoft.kiota.ApiException;
+import io.apicurio.registry.rest.client.models.ProblemDetails;
+import io.axual.ksml.data.exception.RecordSchemaException;
+import io.axual.ksml.data.exception.SchemaRegistryUnreachableException;
 import io.stoatflow.core.exception.DeserializationExceptionHandler;
 import io.stoatflow.core.exception.ProcessingExceptionHandler;
 import io.stoatflow.core.exception.ProductionExceptionHandler;
@@ -39,9 +43,10 @@ import org.graalvm.polyglot.PolyglotException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.ArrayList;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
@@ -56,6 +61,7 @@ public class ErrorHandling {
     private static final String FIELD_NULL = "<null>";
     private static final String STRING_PREFIX = "(string)";
     private static final int MAX_CAUSE_DEPTH = 50;
+    private static final String REGISTRY_UNREACHABLE_STOP = "The schema registry can not be reached, which is not a problem of the record, so KSML stops instead of skipping it";
     // Errors of the Confluent and the Apicurio (Kiota) schema registry clients
     private static final Set<String> REGISTRY_CLIENT_ERRORS = Set.of(
             "io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException",
@@ -105,7 +111,17 @@ public class ErrorHandling {
         return data == null ? DATA_NULL : STRING_PREFIX + data;
     }
 
+    private void logCause(Logger logger, Exception exception, RecordSchemaException recordSchemaError) {
+        if (recordSchemaError != null) {
+            // The schema of the record is wrong, so a stack trace adds nothing
+            logger.error("Caused by: {}", recordSchemaError.getMessage());
+        } else {
+            logger.error("Caused by: {}", exception.getMessage(), exception);
+        }
+    }
+
     private void logError(Logger logger, String errorType, Object context, String key, String value, Exception exception) {
+        final var recordSchemaError = findCause(exception, RecordSchemaException.class);
         switch(context) {
             case DeserializationContext ctx: {
                 logger.error("Deserialization error:\n  topic={}\n  partition={}\n  offset={}\n  key={}\n  value={}\n",
@@ -114,7 +130,7 @@ public class ErrorHandling {
                         ctx.getOffset(),
                         key,
                         value);
-                logger.error("Caused by: {}", exception.getMessage(), exception);
+                logCause(logger, exception, recordSchemaError);
                 break;
             }
             case ProcessingContext ctx: {
@@ -126,7 +142,7 @@ public class ErrorHandling {
                         ctx.getTimestamp(),
                         key,
                         value);
-                logger.error("Caused by: {}", exception.getMessage(), exception);
+                logCause(logger, exception, recordSchemaError);
                 break;
             }
             case ProductionContext ctx: {
@@ -139,13 +155,13 @@ public class ErrorHandling {
                         ctx.getProcessorNodeId(),
                         key,
                         value);
-                logger.error("Caused by: {}", exception.getMessage(), exception);
+                logCause(logger, exception, recordSchemaError);
                 break;
             }
             case ErrorHandlerContext ctx: {
                 logger.error("{} error:\n  topic={}\n  partition={}\n  offset={}\n  processorNodeId={}\n  key={}\n  value={}\n",
                         errorType, ctx.topic(), ctx.partition(), ctx.offset(), ctx.processorNodeId(), key, value);
-                logger.error("Caused by: {}", exception.getMessage(), exception);
+                logCause(logger, exception, recordSchemaError);
                 break;
             }
             default: throw new UnsupportedOperationException("Unsupported context type: " + context.getClass().getName());
@@ -158,6 +174,10 @@ public class ErrorHandling {
             final var keyStr = consumeHandler.logPayload() ? bytesToString(rec.key()) : DATA_MASK;
             final var valueStr = consumeHandler.logPayload() ? bytesToString(rec.value()) : DATA_MASK;
             logError(consumeExceptionLogger, "Deserialization", context, keyStr, valueStr, exception);
+        }
+        if (isRegistryUnreachable(exception)) {
+            if (consumeHandler.log()) consumeExceptionLogger.error(REGISTRY_UNREACHABLE_STOP);
+            return DeserializationExceptionHandler.Response.fail();
         }
         return switch (consumeHandler.handlerType()) {
             case CONTINUE_ON_FAIL -> DeserializationExceptionHandler.Response.resume();
@@ -188,6 +208,11 @@ public class ErrorHandling {
                     }
                     yield ProcessingExceptionHandler.Response.fail();
                 }
+                if (isRegistryUnreachable(exception)) {
+                    if (processHandler.log()) processExceptionLogger.error(REGISTRY_UNREACHABLE_STOP);
+                    yield ProcessingExceptionHandler.Response.fail();
+                }
+                if (isRecordSchemaError(exception)) yield ProcessingExceptionHandler.Response.resume();
                 // The record may be fine, so skipping it could lose a good record
                 if (isRegistryOrNetworkError(exception)) {
                     if (processHandler.log()) {
@@ -275,10 +300,14 @@ public class ErrorHandling {
                     produceHandler.logPayload() ? objectToString(value) : DATA_MASK,
                     exception);
         }
+        if (isRegistryUnreachable(exception)) {
+            if (produceHandler.log()) produceExceptionLogger.error(REGISTRY_UNREACHABLE_STOP);
+            return false;
+        }
         return switch (produceHandler.handlerType()) {
             case CONTINUE_ON_FAIL -> {
                 // The record may be fine, so skipping it could lose a good record
-                final var skip = !isRegistryOrNetworkError(exception);
+                final var skip = isRecordSchemaError(exception) || !isRegistryOrNetworkError(exception);
                 if (!skip && produceHandler.log()) {
                     produceExceptionLogger.error("The error comes from the schema registry or the network, not from the record, so KSML stops instead of skipping it");
                 }
@@ -303,8 +332,34 @@ public class ErrorHandling {
         return anyCause(throwable, cause -> cause instanceof IOException || cause instanceof TimeoutException || isRegistryClientError(cause));
     }
 
+    /**
+     * Returns true when KSML's own registry client found that the schema registry can not be reached. KSML always
+     * stops then, whatever the error handler says.
+     */
+    static boolean isRegistryUnreachable(Throwable throwable) {
+        return hasCause(throwable, SchemaRegistryUnreachableException.class);
+    }
+
+    /**
+     * Returns true when the schema of the record is wrong, for example a bad header or a schema id that the
+     * registry does not know. The error handler decides, also when a registry error is a cause.
+     */
+    static boolean isRecordSchemaError(Throwable throwable) {
+        return hasCause(throwable, RecordSchemaException.class);
+    }
+
     private static boolean hasCause(Throwable throwable, Class<? extends Throwable> type) {
         return anyCause(throwable, type::isInstance);
+    }
+
+    private static <T extends Throwable> T findCause(Throwable throwable, Class<T> type) {
+        var cause = throwable;
+        for (var depth = 0; cause != null && depth < MAX_CAUSE_DEPTH; depth++) {
+            if (cause instanceof PolyglotException polyglot && polyglot.isHostException()) cause = polyglot.asHostException();
+            if (type.isInstance(cause)) return type.cast(cause);
+            cause = cause.getCause();
+        }
+        return null;
     }
 
     private static boolean anyCause(Throwable throwable, Predicate<Throwable> test) {
@@ -327,9 +382,36 @@ public class ErrorHandling {
 
     private static String rootCauseMessage(Throwable throwable) {
         var cause = throwable;
-        while (cause.getCause() != null) {
+        // The registry error has the clear message, its causes only have the client's
+        while (cause.getCause() != null && !(cause instanceof SchemaRegistryUnreachableException)) {
             cause = cause.getCause();
         }
-        return cause.getClass().getSimpleName() + (cause.getMessage() != null ? ": " + cause.getMessage() : "");
+        final var message = messageOf(cause);
+        return cause.getClass().getSimpleName() + (message != null ? ": " + message : "");
+    }
+
+    /**
+     * Returns the message of an error. An error of the Apicurio registry client often has no message, so for it
+     * the HTTP status, the title and the detail of the registry's answer are returned instead.
+     *
+     * @param error the error
+     * @return the message, or null when the error has none
+     */
+    static String messageOf(Throwable error) {
+        if (!(error instanceof ApiException apiError)) return error.getMessage();
+        final var parts = new ArrayList<String>();
+        var status = apiError.getResponseStatusCode();
+        if (error instanceof ProblemDetails problem) {
+            if (problem.getStatus() != null) status = problem.getStatus();
+            addText(parts, problem.getTitle());
+            addText(parts, problem.getDetail());
+        }
+        addText(parts, error.getMessage());
+        if (status > 0) parts.addFirst("HTTP " + status);
+        return parts.isEmpty() ? null : String.join(", ", parts);
+    }
+
+    private static void addText(List<String> parts, String text) {
+        if (text != null && !text.isBlank() && !parts.contains(text)) parts.add(text);
     }
 }

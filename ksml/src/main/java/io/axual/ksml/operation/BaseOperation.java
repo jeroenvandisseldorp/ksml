@@ -24,6 +24,7 @@ import io.axual.ksml.data.compare.Assignable;
 import io.axual.ksml.data.exception.BaseException;
 import io.axual.ksml.data.exception.DataException;
 import io.axual.ksml.data.mapper.DataObjectFlattener;
+import io.axual.ksml.data.object.DataBytes;
 import io.axual.ksml.data.object.DataInteger;
 import io.axual.ksml.data.object.DataObject;
 import io.axual.ksml.data.object.DataString;
@@ -47,7 +48,7 @@ import io.axual.ksml.generator.StreamDataType;
 import io.axual.ksml.generator.TopologyBuildContext;
 import io.axual.ksml.generator.TopologyResources;
 import io.axual.ksml.metric.MetricTags;
-import io.axual.ksml.store.StoreUtil;
+import io.axual.ksml.operation.processor.RemoveSchemaIdHeadersProcessor;
 import io.axual.ksml.stream.KStreamWrapper;
 import io.axual.ksml.stream.KTableWrapper;
 import io.axual.ksml.stream.StreamWrapper;
@@ -55,6 +56,7 @@ import io.axual.ksml.type.UserType;
 import io.axual.ksml.user.UserFunction;
 import io.axual.ksml.user.UserStreamPartitioner;
 import io.axual.ksml.user.UserValueJoiner;
+import io.stoatflow.core.processor.FixedKeyProcessorSupplier;
 import io.stoatflow.core.state.KeyValueStore;
 import io.stoatflow.core.state.SessionStore;
 import io.stoatflow.core.state.WindowStore;
@@ -62,6 +64,7 @@ import io.axual.ksml.util.KafkaNames;
 import io.stoatflow.core.topology.Grouped;
 import io.stoatflow.core.topology.JoinWindows;
 import io.stoatflow.core.topology.Joined;
+import io.stoatflow.core.topology.KStream;
 import io.stoatflow.core.topology.KeyValueMapper;
 import io.stoatflow.core.topology.Materialized;
 import io.stoatflow.core.topology.Named;
@@ -91,6 +94,9 @@ import static io.axual.ksml.definition.DefinitionConstants.HEADERS_TYPE;
 public abstract class BaseOperation implements StreamOperation {
     private static final String ERROR_IN_TOPOLOGY = "Error in topology";
     private static final String PARTITIONER_NAME = "Partitioner";
+    private static final int MAX_NAME_LENGTH = 249;
+    private static final String REMOVE_SCHEMA_ID_HEADERS_SUFFIX = "-remove-schema-id-headers";
+    private static final String KEY_CHANGE_SUFFIX = "-key";
 
     private static final DataObjectFlattener DATA_OBJECT_FLATTENER = new DataObjectFlattener();
     protected final String name;
@@ -424,6 +430,19 @@ public abstract class BaseOperation implements StreamOperation {
         return name != null ? Named.as(name) : null;
     }
 
+    /**
+     * Marks a key change made in a {@code process} step, which a key operation uses when its function uses state
+     * stores. Kafka Streams doesn't see a key change in {@code process} (KAFKA-19668), so with optimization 'all' it
+     * would put the repartition topic before the step, partitioned by an older key, or fail to build the topology. The
+     * marker is a {@code selectKey} that keeps the key, so the repartition topic comes after the step. Without that
+     * optimization each repartition topic comes after its own key change already, so there is no marker.
+     */
+    protected KStream<Object, Object> markKeyChange(KStream<Object, Object> stream, TopologyBuildContext context) {
+        if (!context.mergesRepartitionTopics()) return stream;
+        // The parser names every operation
+        return stream.selectKey((key, value) -> key, Named.as(keyChangeStepName(name)));
+    }
+
     protected Grouped<Object, Object> groupedOf(StreamDataType k, StreamDataType v, KeyValueStateStoreDefinition store) {
         var grouped = Grouped.with(k.serde(), v.serde());
         if (name != null) grouped = grouped.withName(name);
@@ -432,19 +451,121 @@ public abstract class BaseOperation implements StreamOperation {
     }
 
     protected Produced<Object, Object> producedOf(StreamDataType k, StreamDataType v, StreamPartitioner<Object, Object> partitioner) {
-        checkWrite(k);
-        checkWrite(v);
+        return producedOf(k, v, partitioner, null);
+    }
+
+    /**
+     * @param k           the key type that is written
+     * @param v           the value type that is written
+     * @param partitioner the partitioner, or null
+     * @param topic       the name of the topic as in the definition, or null when a topic name extractor picks it
+     * @return the produced of the write
+     */
+    protected Produced<Object, Object> producedOf(StreamDataType k, StreamDataType v, StreamPartitioner<Object, Object> partitioner, String topic) {
+        final var resolvedTopic = topic != null ? ExecutionContext.INSTANCE.resolveTopicName(topic) : null;
+        checkWrite(k, resolvedTopic);
+        checkWrite(v, resolvedTopic);
         var produced = Produced.with(k.serde(), v.serde());
         if (partitioner != null) produced = produced.withStreamPartitioner(partitioner);
         if (name != null) produced = produced.withName(name);
         return produced;
     }
 
-    private void checkWrite(StreamDataType type) {
+    /**
+     * Adds a step that removes the schema id headers that Kafka Streams copied from the input record, before a write
+     * to an output topic, a repartition topic or a store.
+     *
+     * @param stream    the stream that is written
+     * @param keyType   the type of the key that is written
+     * @param valueType the type of the value that is written
+     * @return the stream without the copied schema id headers
+     */
+    protected KStream<Object, Object> withoutSchemaIdHeaders(KStream<Object, Object> stream, StreamDataType keyType, StreamDataType valueType) {
+        return withoutSchemaIdHeaders(stream, keyType, valueType, name);
+    }
+
+    /**
+     * Same as {@link #withoutSchemaIdHeaders(KStream, StreamDataType, StreamDataType)}, for a step that changes the
+     * key, before the key change. With optimization 'all', Kafka Streams moves the steps between a key change and its
+     * repartition topic behind the topic, also the step that removes the headers before a {@code groupByKey} or a
+     * join. It does not move a step before the key change. Without that optimization there is no step.
+     *
+     * @param stream    the stream before the key change
+     * @param keyType   the type of the new key
+     * @param valueType the type of the value after the key change
+     * @param context   the context of the topology
+     * @return the stream without the copied schema id headers, or the same stream
+     */
+    protected KStream<Object, Object> withoutSchemaIdHeadersBeforeKeyChange(KStream<Object, Object> stream, StreamDataType keyType, StreamDataType valueType, TopologyBuildContext context) {
+        if (!context.mergesRepartitionTopics()) return stream;
+        return withoutSchemaIdHeaders(stream, keyType, valueType);
+    }
+
+    /**
+     * Same as {@link #withoutSchemaIdHeaders(KStream, StreamDataType, StreamDataType)}, for the other stream of a
+     * join, which needs a step name of its own. A join of a stream with itself gets the cleaned input stream, so the
+     * join keeps one parent and {@code topology.optimization: all} can still use one store for it.
+     *
+     * @param other        the other stream of the join
+     * @param input        the input stream of the join
+     * @param cleanedInput the input stream without the copied schema id headers
+     * @return the other stream without the copied schema id headers
+     */
+    protected KStream<Object, Object> withoutSchemaIdHeadersOfOtherStream(KStreamWrapper other, KStreamWrapper input, KStream<Object, Object> cleanedInput) {
+        if (other.stream == input.stream) return cleanedInput;
+        return withoutSchemaIdHeaders(other.stream, other.keyType(), other.valueType(), name != null ? name + "-other" : null);
+    }
+
+    private static KStream<Object, Object> withoutSchemaIdHeaders(KStream<Object, Object> stream, StreamDataType keyType, StreamDataType valueType, String stepName) {
+        final var schemaIdHeaders = ExecutionContext.INSTANCE.notationLibrary().schemaIdHeaders();
+        final var removeKey = !isBytes(keyType);
+        final var removeValue = !isBytes(valueType);
+        final FixedKeyProcessorSupplier<Object, Object, Object> supplier = () -> new RemoveSchemaIdHeadersProcessor(schemaIdHeaders, removeKey, removeValue);
+        if (stepName == null) return stream.processValues(supplier);
+        return stream.processValues(supplier, Named.as(removeSchemaIdHeadersStepName(stepName)));
+    }
+
+    // Kafka Streams allows names of at most 249 characters. A cut name gets a hash of the full name, so two long
+    // names that start the same still give two step names.
+    private static String derivedStepName(String name, String suffix) {
+        if (name.length() + suffix.length() <= MAX_NAME_LENGTH) return name + suffix;
+        final var hash = "-" + String.format("%08x", name.hashCode());
+        return name.substring(0, MAX_NAME_LENGTH - suffix.length() - hash.length()) + hash + suffix;
+    }
+
+    static String removeSchemaIdHeadersStepName(String name) {
+        return derivedStepName(name, REMOVE_SCHEMA_ID_HEADERS_SUFFIX);
+    }
+
+    static String keyChangeStepName(String name) {
+        return derivedStepName(name, KEY_CHANGE_SUFFIX);
+    }
+
+    private static boolean isBytes(StreamDataType type) {
+        return type != null && type.userType().dataType() == DataBytes.DATATYPE;
+    }
+
+    private void checkWrite(StreamDataType type, String topic) {
         final var notation = ExecutionContext.INSTANCE.notationLibrary().getIfExists(type.userType().notation());
         if (notation == null) return;
         try {
-            notation.checkWrite(type.userType().dataType(), type.isKey());
+            notation.checkWrite(type.userType().dataType(), type.isKey(), topic);
+        } catch (DataException e) {
+            throw topologyError(BaseException.reasonOf(e));
+        }
+    }
+
+    /**
+     * Checks at startup that the notation of the target type can write data of the source type.
+     *
+     * @param target the type that is written
+     * @param source the type of the data that comes in
+     */
+    protected void checkWriteFrom(StreamDataType target, StreamDataType source) {
+        final var notation = ExecutionContext.INSTANCE.notationLibrary().getIfExists(target.userType().notation());
+        if (notation == null) return;
+        try {
+            notation.checkWriteFrom(target.userType().dataType(), source.userType().dataType());
         } catch (DataException e) {
             throw topologyError(BaseException.reasonOf(e));
         }
@@ -474,6 +595,8 @@ public abstract class BaseOperation implements StreamOperation {
     // Always given, so that Kafka Streams names the repartition topic after the operation and doesn't generate its name
     protected Repartitioned<Object, Object> repartitionedOf(StreamDataType k, StreamDataType v, Integer numberOfPartitions, StreamPartitioner<Object, Object> partitioner) {
         var repartitioned = Repartitioned.with(k.serde(), v.serde());
+        // StoatFlow has no repartition topic, and uses this as the number of lanes after the step
+        if (numberOfPartitions != null) repartitioned = repartitioned.withNumberOfPartitions(numberOfPartitions);
         if (partitioner != null) repartitioned = repartitioned.withStreamPartitioner(partitioner);
         if (name != null) repartitioned = repartitioned.withName(name);
         return repartitioned;
@@ -483,6 +606,7 @@ public abstract class BaseOperation implements StreamOperation {
         var printed = filename != null ? Printed.toFile(filename) : Printed.toSysOut();
         if (label != null) printed = printed.withLabel(label);
         if (mapper != null) printed = printed.withKeyValueMapper(mapper);
+        if (name != null) printed = printed.withName(name);
         return printed;
     }
 
@@ -493,28 +617,10 @@ public abstract class BaseOperation implements StreamOperation {
     }
 
     /**
-     * @param hasSharedStore whether the join has a shared store for records without a match: {@code true} for a left
-     *                       or outer join, {@code false} for an inner join
-     */
-    protected StreamJoined<Object, Object, Object> streamJoinedOf(TopologyBuildContext context, WindowStateStoreDefinition thisStore, WindowStateStoreDefinition otherStore, KStreamWrapper thisStream, KStreamWrapper otherStream, JoinWindows joinWindows, boolean hasSharedStore) {
-        var result = StreamJoined.with(thisStream.keyType().serde(), thisStream.valueType().serde(), otherStream.valueType().serde());
-        if (name != null) result = result.withName(name);
-        result = streamJoinedLogging(thisStore, otherStore, hasSharedStore) ? result.withLoggingEnabled(new HashMap<>()) : result.withLoggingDisabled();
-        if (thisStore != null) {
-            if (thisStore.name() != null) result = result.withStoreName(thisStore.name());
-            result = result.withThisStoreSupplier(StoreUtil.validatedWindowStore(thisStore, joinWindows, context.headersStoreFormat()));
-        }
-        if (otherStore != null) {
-            result = result.withOtherStoreSupplier(StoreUtil.validatedWindowStore(otherStore, joinWindows, context.headersStoreFormat()));
-        }
-        return result;
-    }
-
-    /**
      * Kafka Streams always logs join stores built from given suppliers, and applies the {@link StreamJoined} logging
      * only to the shared store of a left or outer join. That store is logged unless both join stores turn logging off.
      */
-    private static boolean streamJoinedLogging(WindowStateStoreDefinition thisStore, WindowStateStoreDefinition otherStore, boolean hasSharedStore) {
+    protected static boolean streamJoinedLogging(WindowStateStoreDefinition thisStore, WindowStateStoreDefinition otherStore, boolean hasSharedStore) {
         final var thisOff = loggingDisabled(thisStore);
         final var otherOff = loggingDisabled(otherStore);
         if (hasSharedStore && thisOff && otherOff) {
@@ -522,8 +628,8 @@ public abstract class BaseOperation implements StreamOperation {
             log.info("Join stores '{}' and '{}' set 'logging: false': the shared store of the join has no changelog topic, and Kafka Streams keeps the changelog topics of the join stores",
                     thisStore.name(), otherStore.name());
         } else {
-            if (thisOff) warnJoinStoreLoggingWithoutEffect(thisStore, otherStore, hasSharedStore);
-            if (otherOff) warnJoinStoreLoggingWithoutEffect(otherStore, thisStore, hasSharedStore);
+            if (thisOff) warnJoinStoreLoggingWithoutEffect(thisStore, otherStore, "otherStore", hasSharedStore);
+            if (otherOff) warnJoinStoreLoggingWithoutEffect(otherStore, thisStore, "thisStore", hasSharedStore);
         }
         return !(thisOff && otherOff);
     }
@@ -532,9 +638,9 @@ public abstract class BaseOperation implements StreamOperation {
         return store != null && !store.logging();
     }
 
-    private static void warnJoinStoreLoggingWithoutEffect(WindowStateStoreDefinition store, WindowStateStoreDefinition otherStore, boolean hasSharedStore) {
+    private static void warnJoinStoreLoggingWithoutEffect(WindowStateStoreDefinition store, WindowStateStoreDefinition otherStore, String otherField, boolean hasSharedStore) {
         if (hasSharedStore) {
-            final var other = otherStore != null ? "'" + otherStore.name() + "'" : "the other join store";
+            final var other = otherStore != null ? "'" + otherStore.name() + "'" : "a declared " + otherField;
             log.warn("Join store '{}' sets 'logging: false', which has no effect unless {} sets it too: Kafka Streams always gives join stores a changelog topic, and only then turns off the one of the shared store (see 'For Stream-Stream Joins' in the state store reference)",
                     store.name(), other);
         } else {

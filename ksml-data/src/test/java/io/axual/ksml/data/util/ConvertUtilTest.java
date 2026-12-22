@@ -40,6 +40,7 @@ import io.axual.ksml.data.object.DataShort;
 import io.axual.ksml.data.object.DataString;
 import io.axual.ksml.data.object.DataStruct;
 import io.axual.ksml.data.object.DataTuple;
+import io.axual.ksml.data.object.DataUInt64;
 import io.axual.ksml.data.schema.DataSchema;
 import io.axual.ksml.data.schema.EnumSchema;
 import io.axual.ksml.data.schema.StructSchema;
@@ -528,5 +529,41 @@ class ConvertUtilTest {
         assertThat(converter.convert(DataShort.DATATYPE, new DataDouble(6.0))).isEqualTo(new DataShort((short) 6));
         assertThat(converter.convert(DataInteger.DATATYPE, new DataDouble(6.0))).isEqualTo(new DataInteger(6));
         assertThat(converter.convert(DataLong.DATATYPE, new DataDouble(6.0))).isEqualTo(new DataLong(6L));
+    }
+
+    @Test
+    @DisplayName("convert: a tuple becomes a list when a list or a JSON value (struct or list) is expected")
+    void convert_tupleToList() {
+        final var tuple = new DataTuple(new DataDouble(1.5), new DataString("x"));
+        final var expected = new DataList();
+        expected.add(new DataDouble(1.5), new DataString("x"));
+        final var jsonType = new UnionType(new UnionType.Member(new StructType()), new UnionType.Member(new ListType()));
+
+        assertThat(converter.convert(new ListType(), tuple, false)).isEqualTo(expected);
+        assertThat(converter.convert(jsonType, tuple, false)).isEqualTo(expected);
+    }
+
+    @Test
+    @DisplayName("convert: the elements of a tuple are converted to the value type of the list")
+    void convert_tupleToTypedList() {
+        final var tuple = new DataTuple(new DataInteger(1), new DataDouble(2.5));
+        final var expected = new DataList(DataDouble.DATATYPE);
+        expected.add(new DataDouble(1.0), new DataDouble(2.5));
+
+        assertThat(converter.convert(new ListType(DataDouble.DATATYPE), tuple, false)).isEqualTo(expected);
+    }
+
+    @Test
+    @DisplayName("A uint64 value above 2^63 - 1 converts to a double, and fails for smaller integer types")
+    void convertsLargeUint64Values() {
+        final var large = new DataUInt64(-1L);
+        assertThat(converter.convert(DataDouble.DATATYPE, large)).isEqualTo(new DataDouble(Math.pow(2, 64)));
+        assertThat(converter.convert(DataFloat.DATATYPE, large)).isEqualTo(new DataFloat((float) Math.pow(2, 64)));
+        assertThat(converter.convert(DataLong.DATATYPE, large)).isSameAs(large);
+        assertThat(converter.convert(DataString.DATATYPE, large)).isEqualTo(new DataString("18446744073709551615"));
+        assertThatThrownBy(() -> converter.convert(DataInteger.DATATYPE, large))
+                .isInstanceOf(DataException.class)
+                .hasMessageContaining("18446744073709551615 does not fit in a long");
+        assertThat(converter.convert(DataInteger.DATATYPE, new DataUInt64(42L))).isEqualTo(new DataInteger(42));
     }
 }

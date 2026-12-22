@@ -27,11 +27,14 @@ import io.axual.ksml.data.object.DataEnum;
 import io.axual.ksml.data.object.DataInteger;
 import io.axual.ksml.data.object.DataLong;
 import io.axual.ksml.data.object.DataString;
+import io.axual.ksml.data.object.DataUInt64;
 import io.axual.ksml.data.schema.DataSchema;
 import io.axual.ksml.data.schema.EnumSchema;
 import io.axual.ksml.data.schema.ListSchema;
+import io.axual.ksml.data.schema.LogicalSchema;
 import io.axual.ksml.data.schema.MapSchema;
 import io.axual.ksml.data.schema.StructSchema;
+import io.axual.ksml.data.schema.logical.LogicalTypeConstants;
 import io.axual.ksml.data.type.EnumType;
 import org.junit.jupiter.api.Test;
 
@@ -86,8 +89,10 @@ class ProtobufDescriptorSchemaMapperTest {
         assertThat(schema.additionalFieldsAllowed()).isFalse();
         for (final var name : new String[]{"i32", "s32", "sf32"})
             assertThat(schema.field(name).schema()).as(name).isEqualTo(DataSchema.INTEGER_SCHEMA);
-        for (final var name : new String[]{"u32", "f32", "i64", "s64", "sf64", "u64", "f64"})
+        for (final var name : new String[]{"u32", "f32", "i64", "s64", "sf64"})
             assertThat(schema.field(name).schema()).as(name).isEqualTo(DataSchema.LONG_SCHEMA);
+        for (final var name : new String[]{"u64", "f64"})
+            assertThat(schema.field(name).schema()).as(name).isEqualTo(new LogicalSchema(LogicalTypeConstants.UINT64_TYPE));
         assertThat(schema.field("fl").schema()).isEqualTo(DataSchema.FLOAT_SCHEMA);
         assertThat(schema.field("db").schema()).isEqualTo(DataSchema.DOUBLE_SCHEMA);
         assertThat(schema.field("b").schema()).isEqualTo(DataSchema.BOOLEAN_SCHEMA);
@@ -187,27 +192,20 @@ class ProtobufDescriptorSchemaMapperTest {
     }
 
     @Test
-    void mapsWellKnownTypesAsPlainMessages() {
+    void mapsWellKnownTypes() {
         final var schema = mapper.toDataSchema(message("wkt.proto", "Event"));
 
         final var at = (StructSchema) schema.field("at").schema();
         assertThat(at.fullName()).isEqualTo("google.protobuf.Timestamp");
         assertThat(at.field("seconds").schema()).isEqualTo(DataSchema.LONG_SCHEMA);
         assertThat(at.field("nanos").schema()).isEqualTo(DataSchema.INTEGER_SCHEMA);
-        final var maybeCount = (StructSchema) schema.field("maybe_count").schema();
-        assertThat(maybeCount.field("value").schema()).isEqualTo(DataSchema.LONG_SCHEMA);
+        // A wrapper has the schema of its inner value
+        assertThat(schema.field("maybe_count").schema()).isEqualTo(DataSchema.LONG_SCHEMA);
         final var payload = (StructSchema) schema.field("payload").schema();
         assertThat(payload.fields()).extracting(StructSchema.Field::name).containsExactly("type_url", "value");
         assertThat(((StructSchema) schema.field("nothing").schema()).fields()).isEmpty();
-
-        // Struct holds Value, and Value holds Struct and ListValue again
-        final var attrs = (StructSchema) schema.field("attrs").schema();
-        final var value = (StructSchema) ((MapSchema) attrs.field("fields").schema()).valueSchema();
-        assertThat(value.fullName()).isEqualTo("google.protobuf.Value");
-        assertCut((StructSchema) value.field("struct_value").schema(), "google.protobuf.Struct");
-        final var listValue = (StructSchema) value.field("list_value").schema();
-        assertCut((StructSchema) ((ListSchema) listValue.field("values").schema()).valueSchema(), "google.protobuf.Value");
-        assertThat(value.field("null_value").schema()).isInstanceOf(ProtobufEnumSchema.class);
+        // Struct is a map of any value
+        assertThat(schema.field("attrs").schema()).isEqualTo(new MapSchema(DataSchema.ANY_SCHEMA));
     }
 
     @Test
@@ -244,7 +242,7 @@ class ProtobufDescriptorSchemaMapperTest {
         final var schema = mapper.toDataSchema(file.findMessageTypeByName("Msg"));
 
         assertThat(schema.field("u32").defaultValue()).isEqualTo(new DataLong(4294967295L));
-        assertThat(schema.field("u64").defaultValue()).isEqualTo(new DataLong(7L));
+        assertThat(schema.field("u64").defaultValue()).isEqualTo(new DataUInt64(7L));
     }
 
     @Test

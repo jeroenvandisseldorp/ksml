@@ -176,6 +176,8 @@ class KSMLSavedJoinTargetTest {
         // add one without a match and move the time past that
         left.pipeInput("key2", "alone", time);
         left.pipeInput("key3", "later", time.plus(Duration.ofMinutes(5)));
+        // StoatFlow's stream time is the lowest of the input topics, so the other topic has to pass the window too
+        right.pipeInput("key4", "later", time.plus(Duration.ofMinutes(5)));
         assertThat(outerJoined.readKeyValuesToList()).containsExactly(
                 new KeyValue<>("key1", "l+r"),
                 new KeyValue<>("key2", "alone+None"));

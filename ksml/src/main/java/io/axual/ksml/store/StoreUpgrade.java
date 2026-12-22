@@ -64,6 +64,7 @@ public final class StoreUpgrade {
     private static final List<String> INTERNAL_TOPIC_SUFFIXES = List.of(CHANGELOG_SUFFIX, "-repartition", "-subscription-registration-topic", "-subscription-response-topic");
     // Kafka Streams keeps key-value and versioned stores in this subdirectory of the task, other stores in the task
     private static final String KEY_VALUE_STORE_DIRECTORY = "rocksdb";
+    private static final String STOATFLOW_STORE_DIRECTORY = "rocksdb";
     // Kafka Streams names task directories <subtopology>_<partition>
     private static final Pattern TASK_DIRECTORY = Pattern.compile("\\d+_\\d+");
     // Kafka Streams names a store it generates <processor type>-STATE-STORE-<10 digits>, for example
@@ -299,6 +300,32 @@ public final class StoreUpgrade {
             Files.writeString(marker, "KSML 1.x store state checked.\n");
         } catch (IOException e) {
             throw new ExecutionException("Could not check the KSML 1.x store state in " + applicationDirectory, e);
+        }
+    }
+
+    /**
+     * Whether any task of the application has saved data of the store in its local files.
+     *
+     * @param applicationDirectory the state directory of the application
+     * @param store                the store name
+     * @return {@code true} when data files of the store exist, or when the directory can not be read
+     */
+    public static boolean hasLocalData(Path applicationDirectory, String store) {
+        try {
+            return hasStoatFlowData(applicationDirectory.resolve(STOATFLOW_STORE_DIRECTORY).resolve(store))
+                    || taskDirectories(applicationDirectory).stream().anyMatch(task -> hasLocalState(task, store));
+        } catch (IOException | UncheckedIOException _) {
+            return true;
+        }
+    }
+
+    // StoatFlow keeps each store in one directory, without task directories. Saved data can still be in the RocksDB
+    // write-ahead log only, which is empty for a store without data
+    private static boolean hasStoatFlowData(Path directory) throws IOException {
+        if (!Files.isDirectory(directory)) return false;
+        if (hasDataFiles(directory)) return true;
+        try (var files = Files.walk(directory)) {
+            return files.anyMatch(file -> file.getFileName().toString().endsWith(".log") && file.toFile().length() > 0);
         }
     }
 

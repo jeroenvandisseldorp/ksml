@@ -47,6 +47,8 @@ public final class TestStreamsBuilder {
         final var props = new Properties();
         props.put(StreamsConfig.APPLICATION_ID_CONFIG, "ksml-test");
         props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
+        // As the runner sets it
+        props.put("stoatflow.topology.processor-api-key-affinity", "PRESUMED");
         props.putAll(config);
         return new StreamsBuilder(new TopologyConfig(StreamsConfig.fromProperties(props).build()));
     }

@@ -220,6 +220,17 @@ class TopologyGeneratorBasicTest {
 
     @Test
     @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
+    @DisplayName("a key operation with stores and a name of 249 characters builds, without a key change marker")
+    void keyOperationWithStoresAndLongNameBuilds() throws Exception {
+        final var topology = createTopology("pipelines/test-select-key-with-store-long-name.yaml");
+        final var stepName = "test_" + "r".repeat(244);
+        assertThat(topology.describe().toString())
+                .contains(stepName)
+                .doesNotContain("-key");
+    }
+
+    @Test
+    @EnabledIf(value = "isRunningOnGraalVM", disabledReason = "This test needs GraalVM to work")
     @DisplayName("a grouped stream from groupBy in a cogroup and also in count shares one repartition")
     void repartitionedStreamInCogroupAndCountWorks() throws Exception {
         // Kafka Streams needs topology.optimization=all for this. StoatFlow ignores that setting and builds it anyway.

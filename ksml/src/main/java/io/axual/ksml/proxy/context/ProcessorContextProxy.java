@@ -63,6 +63,7 @@ public class ProcessorContextProxy implements AbstractProxy {
     private static final HeaderDataObjectMapper HEADER_MAPPER = new HeaderDataObjectMapper();
 
     // The class of the ksml Python module that wraps a ProcessorContextProxy
+    private static final long NO_STREAM_TIME = -1;
     private static final String PROXY_NAME = "context";
     private static final String PROXY_CLASS_NAME = "KSMLProcessorContext";
     public static final InjectedParameter INJECT_CONTEXT = new InjectedParameter(PROXY_NAME, PROXY_CLASS_NAME);
@@ -179,7 +180,8 @@ public class ProcessorContextProxy implements AbstractProxy {
     @HostAccess.Export
     public long currentStreamTimeMs() {
         checkValid();
-        return context.currentStreamTimeMs();
+        // Kafka Streams returns -1 before the first record, StoatFlow the lowest long
+        return Math.max(NO_STREAM_TIME, context.currentStreamTimeMs());
     }
 
     @HostAccess.Export

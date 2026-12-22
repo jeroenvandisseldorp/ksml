@@ -88,6 +88,7 @@ import io.stoatflow.core.topology.SessionWindowedCogroupedKStream;
 import io.stoatflow.core.topology.SessionWindowedKStream;
 import io.stoatflow.core.topology.TimeWindowedCogroupedKStream;
 import io.stoatflow.core.topology.TimeWindowedKStream;
+import org.mockito.Answers;
 
 import java.time.Duration;
 import java.util.List;
@@ -98,6 +99,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.when;
 
 /**
@@ -193,6 +195,11 @@ final class OperationTestSupport {
 
     /** A minimal, fully typed base function definition with the given result type. */
     static FunctionDefinition genericFunction(UserType resultType) {
+        return genericFunction(resultType, List.of());
+    }
+
+    /** Like {@link #genericFunction(UserType)}, for a function that uses the given state stores. */
+    static FunctionDefinition genericFunction(UserType resultType, List<String> storeNames) {
         return FunctionDefinition.as(
                 "generic",
                 "ns",
@@ -201,7 +208,7 @@ final class OperationTestSupport {
                 PythonSource.of(null, null, (String) null),
                 resultType,
                 List.of(),
-                List.of());
+                storeNames);
     }
 
     static FunctionDefinition genericFunction() {
@@ -249,12 +256,24 @@ final class OperationTestSupport {
         return new KeyTransformerDefinition(genericFunction());
     }
 
+    static KeyTransformerDefinition keyTransformerWithStore(String storeName) {
+        return new KeyTransformerDefinition(genericFunction(UNKNOWN_TYPE, List.of(storeName)));
+    }
+
     static ValueTransformerDefinition valueTransformer() {
         return new ValueTransformerDefinition(genericFunction());
     }
 
+    static ValueTransformerDefinition valueTransformerWithStore(String storeName) {
+        return new ValueTransformerDefinition(genericFunction(UNKNOWN_TYPE, List.of(storeName)));
+    }
+
     static KeyValueTransformerDefinition keyValueTransformer() {
         return new KeyValueTransformerDefinition(genericFunction(new UserType(new UserTupleType(UNKNOWN_TYPE, UNKNOWN_TYPE))));
+    }
+
+    static KeyValueTransformerDefinition keyValueTransformerWithStore(String storeName) {
+        return new KeyValueTransformerDefinition(genericFunction(new UserType(new UserTupleType(UNKNOWN_TYPE, UNKNOWN_TYPE)), List.of(storeName)));
     }
 
     static KeyValueToKeyValueListTransformerDefinition keyValueToKeyValueListTransformer() {
@@ -262,8 +281,17 @@ final class OperationTestSupport {
                 genericFunction(new UserType(new ListType(new UserTupleType(UNKNOWN_TYPE, UNKNOWN_TYPE)))));
     }
 
+    static KeyValueToKeyValueListTransformerDefinition keyValueToKeyValueListTransformerWithStore(String storeName) {
+        return new KeyValueToKeyValueListTransformerDefinition(
+                genericFunction(new UserType(new ListType(new UserTupleType(UNKNOWN_TYPE, UNKNOWN_TYPE))), List.of(storeName)));
+    }
+
     static KeyValueToValueListTransformerDefinition keyValueToValueListTransformer() {
         return new KeyValueToValueListTransformerDefinition(genericFunction(new UserType(new ListType(DataType.UNKNOWN))));
+    }
+
+    static KeyValueToValueListTransformerDefinition keyValueToValueListTransformerWithStore(String storeName) {
+        return new KeyValueToValueListTransformerDefinition(genericFunction(new UserType(new ListType(DataType.UNKNOWN)), List.of(storeName)));
     }
 
     static MetadataTransformerDefinition metadataTransformer() {
@@ -381,9 +409,37 @@ final class OperationTestSupport {
         return new TimeWindowedKStreamWrapper(mock(TimeWindowedKStream.class), Duration.ofMinutes(1), Duration.ofMinutes(1), key(), value());
     }
 
-    @SuppressWarnings("unchecked")
     static KStreamWrapper kStream() {
-        return new KStreamWrapper(mock(KStream.class), key(), value());
+        return new KStreamWrapper(mockStream(), key(), value());
+    }
+
+    /**
+     * A mocked stream that returns itself from the step that removes the schema id headers. It uses an answer, not
+     * when(), so it can be made inside the stubbing of another mock.
+     */
+    @SuppressWarnings("unchecked")
+    static KStream<Object, Object> mockStream() {
+        return mock(KStream.class, invocation -> "processValues".equals(invocation.getMethod().getName())
+                ? invocation.getMock()
+                : Answers.RETURNS_DEFAULTS.answer(invocation));
+    }
+
+    // How often the step that removes the schema id headers was added to the mocked stream
+    static long processValuesCalls(KStream<Object, Object> stream) {
+        return mockingDetails(stream).getInvocations().stream()
+                .filter(invocation -> "processValues".equals(invocation.getMethod().getName()))
+                .count();
+    }
+
+    /**
+     * A mocked stream that returns {@code cleaned} from the step that removes the schema id headers, so a test can
+     * check that the operation runs on the cleaned stream and not on the input stream.
+     */
+    @SuppressWarnings("unchecked")
+    static KStream<Object, Object> mockStream(KStream<Object, Object> cleaned) {
+        return mock(KStream.class, invocation -> "processValues".equals(invocation.getMethod().getName())
+                ? cleaned
+                : Answers.RETURNS_DEFAULTS.answer(invocation));
     }
 
     @SuppressWarnings("unchecked")

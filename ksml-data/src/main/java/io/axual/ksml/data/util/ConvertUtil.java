@@ -40,6 +40,7 @@ import io.axual.ksml.data.object.DataShort;
 import io.axual.ksml.data.object.DataString;
 import io.axual.ksml.data.object.DataStruct;
 import io.axual.ksml.data.object.DataTuple;
+import io.axual.ksml.data.object.DataUInt64;
 import io.axual.ksml.data.schema.DataSchemaConstants;
 import io.axual.ksml.data.type.DataType;
 import io.axual.ksml.data.type.EnumType;
@@ -232,6 +233,9 @@ public class ConvertUtil {
             // Convert a list without a value type to a list with a specific value type
             case DataList listValue when targetType instanceof ListType targetListType ->
                     convertList(targetListType, listValue, allowFail);
+            // Convert a tuple to a list, for example to write it as a JSON array
+            case DataTuple tupleValue when targetType instanceof ListType targetListType ->
+                    convertTupleToList(targetListType, tupleValue, allowFail);
             // Convert a map with one value type to a map with another value type
             case DataMap mapValue when targetType instanceof MapType targetMapType ->
                     convertMap(targetMapType, mapValue, allowFail);
@@ -293,6 +297,13 @@ public class ConvertUtil {
     }
 
     private DataObject convertLongToTargetType(DataLong val, DataType targetType) {
+        if (val instanceof DataUInt64 unsigned && unsigned.value() != null && unsigned.value() < 0) {
+            if (targetType == DataType.UNKNOWN || targetType == DataLong.DATATYPE) return val;
+            if (targetType == DataDouble.DATATYPE) return new DataDouble(unsigned.doubleValue());
+            if (targetType == DataFloat.DATATYPE) return new DataFloat((float) unsigned.doubleValue());
+            // Fails, because the value is above 2^63 - 1
+            unsigned.signedValue();
+        }
         if (targetType == DataByte.DATATYPE) return new DataByte(NumericRangeChecker.convertLongToByte(val.value()));
         if (targetType == DataShort.DATATYPE) return new DataShort(NumericRangeChecker.convertLongToShort(val.value()));
         if (targetType == DataInteger.DATATYPE) return new DataInteger(NumericRangeChecker.convertLongToInt(val.value()));
@@ -471,6 +482,12 @@ public class ConvertUtil {
         return result;
     }
 
+    private DataList convertTupleToList(ListType expected, DataTuple value, boolean allowFail) {
+        final var result = new DataList(expected.valueType());
+        value.elements().forEach(element -> result.add(convertDataObject(expected.valueType(), element, allowFail)));
+        return result;
+    }
+
     private DataMap convertMap(MapType expected, DataMap value, boolean allowFail) {
         final var result = new DataMap(expected.valueType(), value.isNull());
         value.forEach((key, val) -> result.put(key, convertDataObject(expected.valueType(), val, allowFail)));
@@ -491,7 +508,10 @@ public class ConvertUtil {
 
     private DataStruct convertStruct(StructType expected, DataStruct value, boolean allowFail) {
         final var result = new DataStruct(expected.schema(), value.isNull());
-        value.forEach(structFiller(expected, result, allowFail));
+        // KSML's own Protobuf keys only go to the same message
+        final var messageName = HiddenKeys.messageName(value);
+        final var source = messageName != null && (expected.schema() == null || !messageName.equals(expected.schema().fullName())) ? (DataStruct) HiddenKeys.strip(value) : value;
+        source.forEach(structFiller(expected, result, allowFail));
         return result;
     }
 

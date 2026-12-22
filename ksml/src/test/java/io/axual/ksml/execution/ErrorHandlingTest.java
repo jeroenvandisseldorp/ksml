@@ -22,6 +22,9 @@ package io.axual.ksml.execution;
 
 import io.stoatflow.core.exception.ErrorHandlerContext;
 import com.microsoft.kiota.ApiException;
+import io.apicurio.registry.rest.client.models.ProblemDetails;
+import io.axual.ksml.data.exception.RecordSchemaException;
+import io.axual.ksml.data.exception.SchemaRegistryUnreachableException;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -308,6 +311,72 @@ class ErrorHandlingTest {
         assertThat(errorHandling.skipUnserializableRecord("my_producer", "target-topic", "k", "v", exception, SerializationExceptionOrigin.VALUE)).isFalse();
     }
 
+    private static Exception registryUnreachable() {
+        return new SerializationException("could not serialize", new SchemaRegistryUnreachableException(
+                "Schema registry https://sr did not answer within 10 seconds when KSML fetched schema id 42",
+                "Check that the registry runs and that KSML can reach it.",
+                new TimeoutException()));
+    }
+
+    private static Exception recordSchemaError() {
+        return new SerializationException("could not read", new RecordSchemaException(
+                "Schema registry https://sr does not know the schema (HTTP 404)",
+                new RestClientException("Schema not found", 404, 40403)));
+    }
+
+    @Test
+    @DisplayName("a continue-on-fail consume handler stops when the schema registry can not be reached")
+    void deserializationContinueOnFailStopsWhenRegistryUnreachable() {
+        errorHandling.setConsumeHandler(handler(true, false, CONTINUE_ON_FAIL));
+        final var log = captureStdErr(() -> assertThat(errorHandling.handle(consumerRecord(), registryUnreachable(), context).result())
+                .isEqualTo(DeserializationExceptionHandler.Result.FAIL));
+        assertThat(log).contains("The schema registry can not be reached");
+    }
+
+    @Test
+    @DisplayName("a continue-on-fail process handler stops when the schema registry can not be reached")
+    void processingContinueOnFailStopsWhenRegistryUnreachable() {
+        errorHandling.setProcessHandler(handler(true, false, CONTINUE_ON_FAIL));
+        final var log = captureStdErr(() -> assertThat(errorHandling.handle(new Record<>("key", "value", 0L), registryUnreachable(), context).result())
+                .isEqualTo(ProcessingExceptionHandler.Result.FAIL));
+        assertThat(log).contains("The schema registry can not be reached");
+    }
+
+    @Test
+    @DisplayName("a record with a wrong schema is logged with its reason and without a stack trace")
+    void recordSchemaErrorIsLoggedWithoutStackTrace() {
+        errorHandling.setConsumeHandler(handler(true, false, CONTINUE_ON_FAIL));
+        final var log = captureStdErr(() -> errorHandling.handle(consumerRecord(), recordSchemaError(), context));
+        assertThat(log).contains("Schema registry https://sr does not know the schema (HTTP 404)")
+                .doesNotContain("\tat ");
+    }
+
+    @Test
+    @DisplayName("a continue-on-fail process handler skips a record with a wrong schema, also when a registry error is the cause")
+    void processingContinueOnFailSkipsRecordSchemaError() {
+        errorHandling.setProcessHandler(handler(false, false, CONTINUE_ON_FAIL));
+        assertThat(errorHandling.handle(new Record<>("key", "value", 0L), recordSchemaError(), context).result())
+                .isEqualTo(ProcessingExceptionHandler.Result.RESUME);
+    }
+
+    @Test
+    @DisplayName("a continue-on-fail produce handler stops when the schema registry can not be reached")
+    void serializationContinueOnFailStopsWhenRegistryUnreachable() {
+        errorHandling.setProduceHandler(handler(true, false, CONTINUE_ON_FAIL));
+        final var log = captureStdErr(() -> assertThat(errorHandling.handleSerializationError(context, unserializedRecord(), registryUnreachable(), SerializationExceptionOrigin.VALUE).result())
+                .isEqualTo(ProductionExceptionHandler.Result.FAIL));
+        assertThat(log).contains("The schema registry can not be reached")
+                .contains("for topic target-topic: SchemaRegistryUnreachableException: KSML schema registry error: Schema registry https://sr did not answer");
+    }
+
+    @Test
+    @DisplayName("a continue-on-fail produce handler skips a record with a wrong schema, also when a registry error is the cause")
+    void serializationContinueOnFailSkipsRecordSchemaError() {
+        errorHandling.setProduceHandler(handler(false, false, CONTINUE_ON_FAIL));
+        assertThat(errorHandling.handleSerializationError(context, unserializedRecord(), recordSchemaError(), SerializationExceptionOrigin.VALUE).result())
+                .isEqualTo(ProductionExceptionHandler.Result.RESUME);
+    }
+
     @Test
     @DisplayName("a data error is not an error of the schema registry or the network")
     void dataErrorIsNotRegistryOrNetworkError() {
@@ -355,6 +424,35 @@ class ErrorHandlingTest {
                 .contains("could not serialize the record value for topic target-topic: IllegalArgumentException: not a valid enum symbol")
                 .contains("producer=my_producer")
                 .doesNotContain("the-key", "the-value");
+    }
+
+    @Test
+    @DisplayName("the serialization error log shows the HTTP status, title and detail of an Apicurio registry error")
+    void serializationLogShowsRegistryProblem() {
+        errorHandling.setProduceHandler(handler(true, false, CONTINUE_ON_FAIL));
+        final var problem = new ProblemDetails();
+        problem.setStatus(401);
+        problem.setTitle("Unauthorized");
+        problem.setDetail("Invalid credentials");
+        final var error = new SerializationException("Error serializing", problem);
+        final var log = captureStdErr(() -> errorHandling.skipUnserializableRecord("my_producer", "target-topic", "k", "v", error, SerializationExceptionOrigin.VALUE));
+        assertThat(log).contains("could not serialize the record value for topic target-topic: ProblemDetails: HTTP 401, Unauthorized, Invalid credentials");
+    }
+
+    @Test
+    @DisplayName("the message of a registry client error holds its HTTP status, also when the error has no message")
+    void messageOfRegistryClientError() {
+        assertThat(ErrorHandling.messageOf(new StatusError(503, null))).isEqualTo("HTTP 503");
+        assertThat(ErrorHandling.messageOf(new StatusError(404, "not found"))).isEqualTo("HTTP 404, not found");
+        assertThat(ErrorHandling.messageOf(new ApiException())).isNull();
+        assertThat(ErrorHandling.messageOf(new IllegalStateException("boom"))).isEqualTo("boom");
+    }
+
+    private static final class StatusError extends ApiException {
+        private StatusError(int status, String message) {
+            super(message);
+            setResponseStatusCode(status);
+        }
     }
 
     // --- uncaught exceptions ---------------------------------------------------------------------

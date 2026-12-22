@@ -30,7 +30,9 @@ import io.axual.ksml.generator.YAMLObjectMapper;
 import io.axual.ksml.parser.ParseNode;
 import io.axual.ksml.python.PythonContextConfig;
 import io.stoatflow.core.topology.StreamsBuilder;
+import io.stoatflow.core.config.ProcessorApiKeyAffinity;
 import io.stoatflow.core.config.StreamsConfig;
+import io.stoatflow.core.config.TopologyConfig;
 import io.stoatflow.testutils.TopologyTestDriver;
 import lombok.extern.slf4j.Slf4j;
 import org.graalvm.home.Version;
@@ -172,22 +174,26 @@ public class KSMLTestRunner {
             // Closing the generator after the driver frees the Python contexts, which otherwise stay in memory for
             // every test
             var applicationId = topologyName + ".test";
+            // The same default optimization as the runner, so steps run in the same place as in production
             try (var topologyGenerator = new TopologyGenerator(
                     applicationId,
-                    false,
+                    true,
                     PythonContextConfig.builder()
                             .modulePath(modulesDirectory)
                             .build()
             )) {
-                var streamsBuilder = new StreamsBuilder();
+                var driverProperties = new Properties();
+                driverProperties.put(StreamsConfig.APPLICATION_ID_CONFIG, applicationId);
+                driverProperties.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "dummy:9092");
+                // As the runner sets it, so steps with stores after a key change start in tests too
+                driverProperties.put("stoatflow.topology.processor-api-key-affinity", ProcessorApiKeyAffinity.PRESUMED.name());
+                var streamsBuilder = new StreamsBuilder(new TopologyConfig(StreamsConfig.fromProperties(driverProperties).build()));
                 var topology = topologyGenerator.create(streamsBuilder,
                         ImmutableMap.of("definition", topologyDefinition));
                 log.debug("Topology:\n{}", topology.describe());
                 // Protobuf notations write internal topics without a registry, as in the real runner
                 ExecutionContext.INSTANCE.internalTopicNames().set(InternalTopics.serdeNamesOf(topology.describe(), applicationId));
 
-                var driverProperties = new Properties();
-                driverProperties.put(StreamsConfig.APPLICATION_ID_CONFIG, applicationId);
                 try (var driver = new TopologyTestDriver(topology, driverProperties)) {
                     var producer = new TestDataProducer(driver, suite.streams());
                     producer.produce(testCase.produce());

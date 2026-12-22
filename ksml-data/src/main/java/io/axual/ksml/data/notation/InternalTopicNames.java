@@ -36,7 +36,8 @@ public class InternalTopicNames {
     /**
      * Replaces the names.
      *
-     * @param names the resolved topic names, as Kafka Streams passes them to a serializer
+     * @param names the resolved topic names, as Kafka Streams passes them to a serializer. A {@code *} in a name, which
+     *              Kafka does not allow in topic names, stands for any text
      */
     public void set(Collection<String> names) {
         this.names.set(names != null ? Set.copyOf(names) : Set.of());
@@ -47,7 +48,15 @@ public class InternalTopicNames {
      * @return true when the topic is on the list
      */
     public boolean contains(String topic) {
-        return topic != null && names.get().contains(topic);
+        if (topic == null) return false;
+        final var current = names.get();
+        return current.contains(topic) || current.stream().anyMatch(name -> matches(name, topic));
+    }
+
+    private static boolean matches(String pattern, String topic) {
+        final var star = pattern.indexOf('*');
+        return star >= 0 && topic.length() > pattern.length() - 1
+                && topic.startsWith(pattern.substring(0, star)) && topic.endsWith(pattern.substring(star + 1));
     }
 
     /**

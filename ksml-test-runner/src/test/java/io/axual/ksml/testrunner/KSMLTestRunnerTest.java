@@ -58,7 +58,7 @@ class KSMLTestRunnerTest {
             "produce-block-both-messages-and-generator.yaml",
             "advance-wall-clock-invalid.yaml",
             "advance-wall-clock-negative.yaml",
-            "protobuf-notation-setting-not-supported.yaml",
+            "protobuf-notation-setting-unknown-value.yaml",
             "protobuf-notation-setting-not-accepted.yaml"
     })
     void invalidDefinitionsReturnError(String testFile) {
@@ -132,8 +132,8 @@ class KSMLTestRunnerTest {
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
-            "protobuf-notation-setting-not-supported.yaml | the value 'drop' of setting 'extraFields' is not supported yet",
-            "protobuf-notation-setting-not-accepted.yaml | does not accept the setting 'wireFormat'. Settings this type accepts: extraFields, writerSchemaCheck"
+            "protobuf-notation-setting-unknown-value.yaml | the value 'keep' of setting 'extraFields' is not known. Use 'fail' or 'drop'.",
+            "protobuf-notation-setting-not-accepted.yaml | does not accept the setting 'wireFormat'. wireFormat is a setting of apicurio_protobuf only"
     })
     void protobufNotationSettingErrorNamesTheSetting(String testFile, String expected) {
         var runner = new KSMLTestRunner();
@@ -148,6 +148,16 @@ class KSMLTestRunnerTest {
         var runner = new KSMLTestRunner();
         var results = runner.runTestFile(resource("empty-stores-block.yaml"));
         assertEquals(TestResult.Status.ERROR, results.getFirst().status());
+    }
+
+    @Test
+    void buildsWithTheKeyAffinityOfTheRunner() {
+        // A transformValue with a store after selectKey needs the key affinity that the runner sets, otherwise
+        // StoatFlow refuses the topology. It has no repartition topic, so the other value type is no problem, where
+        // Kafka Streams fails with a ClassCastException (KAFKA-19668)
+        var runner = new KSMLTestRunner();
+        var result = runner.runTestFile(resource("select-key-stateful-to-string-count-test.yaml")).getFirst();
+        assertEquals(TestResult.Status.PASS, result.status(), () -> "Expected PASS, got: " + result);
     }
 
     @Test

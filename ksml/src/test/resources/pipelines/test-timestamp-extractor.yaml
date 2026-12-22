@@ -1,0 +1,17 @@
+streams:
+  input:
+    topic: input_topic
+    keyType: string
+    valueType: json
+    timestampExtractor:
+      code: return record["value"]["at"]
+      resultType: long
+  output:
+    topic: output_topic
+    keyType: string
+    valueType: json
+
+pipelines:
+  main:
+    from: input
+    to: output

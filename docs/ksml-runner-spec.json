@@ -190,7 +190,7 @@
         },
         "extraFields" : {
           "$ref" : "#/$defs/ExtraFields",
-          "description" : "Only for Protobuf: what to do with fields that are not in the schema, fail (default) or drop. This version accepts only fail, another value stops KSML at startup"
+          "description" : "Only for Protobuf: what to do with fields that the target message does not have, fail (default) or drop. With drop, KSML writes the record without them and logs them"
         },
         "schemaRegistry" : {
           "type" : "string",
@@ -202,11 +202,11 @@
         },
         "wireFormat" : {
           "$ref" : "#/$defs/WireFormat",
-          "description" : "Only for apicurio_protobuf: the wire format of the records, apicurio (default) or confluent. This version accepts only apicurio, another value stops KSML at startup"
+          "description" : "Only for apicurio_protobuf: the wire format of the records, apicurio (default) or confluent. With confluent, KSML reads and writes message indexes after the schema id, as the Confluent clients do"
         },
         "writerSchemaCheck" : {
           "$ref" : "#/$defs/WriterSchemaCheck",
-          "description" : "Only for Protobuf: what to do when the writer schema of a record does not match the schema of the definition, fail (default) or warn. This version accepts only fail, another value stops KSML at startup. The check itself is not built yet: a record written with a changed schema is read with the .proto of the stream and is not refused"
+          "description" : "Only for Protobuf: what to do when the writer schema of a record can not be read exactly with the schema of the definition, fail (default) or warn. With fail, the records of that schema id fail; with warn, KSML logs it once and reads them"
         }
       },
       "required" : [ "type" ],
@@ -222,7 +222,7 @@
     },
     "NotationType" : {
       "type" : "string",
-      "enum" : [ "apicurio_avro", "confluent_avro", "apicurio_jsonschema", "apicurio_protobuf", "csv", "xml", "json", "binary" ],
+      "enum" : [ "apicurio_avro", "confluent_avro", "apicurio_jsonschema", "apicurio_protobuf", "confluent_protobuf", "csv", "xml", "json", "binary" ],
       "description" : "Supported notation serializer implementations."
     },
     "PrometheusConfig" : {

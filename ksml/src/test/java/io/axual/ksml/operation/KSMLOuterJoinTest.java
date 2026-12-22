@@ -67,6 +67,8 @@ public class KSMLOuterJoinTest {
 
         // and the join window has passed (by sending a message into the next window)
         inputTopic1.pipeInput("5", "trois", 6000);
+        // StoatFlow's stream time is the lowest of the input topics, so the other topic has to pass the window too
+        inputTopic2.pipeInput("6", "sechs", 6000);
 
         // the result should contain all keys
         Map<String, String> keyValues = mergedTopic.readKeyValuesToMap();
@@ -83,8 +85,8 @@ public class KSMLOuterJoinTest {
     void testJoinWithInMemoryStores() {
         joinAndCheckResults();
 
-        // Kafka Streams makes the shared store in memory only when it recognizes thisStore's supplier as in memory
-        for (final var store : List.of("left_store", "right_store", "left_store-outer-shared-join-store")) {
+        // The store for unmatched records follows thisStore; Kafka Streams names it left_store-outer-shared-join-store
+        for (final var store : List.of("left_store", "right_store", "left_store-outer-store")) {
             assertThat(driver.getAllStateStores()).containsKey(store);
             assertThat(StorePersistence.isPersistent(driver.getAllStateStores().get(store))).as(store).isFalse();
         }
@@ -104,6 +106,8 @@ public class KSMLOuterJoinTest {
 
         // and the join window has passed (by sending a message into the next window)
         inputTopic1.pipeInput("5", "trois", 6000);
+        // StoatFlow's stream time is the lowest of the input topics, so the other topic has to pass the window too
+        inputTopic2.pipeInput("6", "sechs", 6000);
 
         // the result should contain all keys
         Map<String, String> keyValues = mergedTopic.readKeyValuesToMap();
@@ -129,6 +133,8 @@ public class KSMLOuterJoinTest {
 
         // and the join window has passed (by sending a message into the next window)
         inputTopic1.pipeInput("5", "trois", 6000);
+        // StoatFlow's stream time is the lowest of the input topics, so the other topic has to pass the window too
+        inputTopic2.pipeInput("6", "sechs", 6000);
 
         // the result should contain all keys
         Map<String, String> keyValues = mergedTopic.readKeyValuesToMap();
@@ -155,6 +161,8 @@ public class KSMLOuterJoinTest {
 
         // and the join window has passed (by sending a message into the next window)
         inputTopic1.pipeInput("5", "trois", 6000);
+        // StoatFlow's stream time is the lowest of the input topics, so the other topic has to pass the window too
+        inputTopic2.pipeInput("6", "sechs", 6000);
 
         // the result should contain all keys
         Map<String, String> keyValues = mergedTopic.readKeyValuesToMap();
